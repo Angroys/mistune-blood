@@ -1,0 +1,194 @@
+/// Lists and their items.
+namespace mistune
+
+@derive(Copy)
+struct Marker { indent: u64, mark: Sp, text: Sp }
+
+fn marker(m: M) -> Marker { Marker { indent: m.g1.len(), mark: m.g2, text: m.g3 } }
+
+/// Copies d[a..b] with the tabs of its indentation, which starts in column `col`, as spaces.
+fn untab(mut o: std.bytes.Bytes, d: [u8], a: u64, b: u64, col: u64) {
+    let c = col
+    let i = a
+    while i < b {
+        if d[i] == ' ' {
+            o.push_byte(' ')
+            c += 1
+        } else if d[i] == '\t' {
+            let n = 4 - c % 4
+            for _ in 0..n { o.push_byte(' ') }
+            c += n
+        } else { break }
+        i += 1
+    }
+    o.push_bytes(d[i..b])
+}
+
+/// The place where the indentation reaches `cols` columns, and the column reached; NONE if it does not.
+fn indent_to(d: [u8], a: u64, b: u64, cols: u64) -> (u64, u64) {
+    let w: u64 = 0
+    let i = a
+    while i < b {
+        if d[i] == ' ' { w += 1 } else if d[i] == '\t' { w += 4 - w % 4 } else { break }
+        i += 1
+        if w >= cols { return (i, w) }
+    }
+    (NONE, w)
+}
+
+/// ^ {0,ind}BULLET([ \t]*|[ \t][^\n]+)$
+fn item_match(d: [u8], p: u64, end: u64, kind: u8, ind: u64) -> M {
+    let q = p
+    while q < end && q - p < ind && d[q] == ' ' { q += 1 }
+    let i = bullet(d, q, end, kind)
+    if i == NONE || (i < end && !blank(d[i]) && d[i] != '\n') { return NO }
+    M { rule: B_LIST, a: p, b: eol(d, i, end), g1: Sp { a: p, b: q }, g2: Sp { a: q, b: i }, g3: Sp { a: i, b: eol(d, i, end) } }
+}
+
+/// What an item leaves behind for its list.
+struct ListRun { tight: bool, end: u64, at: u64, more: bool, next: Marker, items: Vec<u32> }
+
+pub fn list(mut e: Eng, mut st: St, m: M) -> u64 needs { Py } {
+    let it = marker(m)
+    let d = e.pool.view_of()
+    if lstrip(d, it.text).a == it.text.b {
+        let n = append_para(mut e, mut st)
+        if n != 0 { return n }
+    }
+    d = e.pool.view_of()
+    let kind = d[it.mark.b - 1]
+    let fl: u32 = 0
+    let start: u64 = 1
+    if it.mark.len() > 1 {
+        fl = F_ORDERED
+        start = 0
+        let p = it.mark.a
+        while p < it.mark.b - 1 {
+            let c = decode(d, p)
+            start = start * 10 + decimal(c.c).to_u64()
+            p += c.n
+        }
+        if start != 1 {
+            let n = append_para(mut e, mut st)
+            if n != 0 { return n }
+            fl = fl | F_START
+        }
+    }
+    st.cur = if m.b < st.src.b { m.b + 1 } else { st.src.b }
+    let k: u64 = if st.depth + 1 >= e.cfg.max_block { 4 } else { 2 }
+    let r = ListRun { tight: true, end: 0, at: 0, more: true, next: it, items: [] }
+    while r.more && e.err == 0 { list_item(mut e, mut st, mut r, kind, k) }
+    if r.tight {
+        fl = fl | F_TIGHT
+        for i in r.items {
+            let c = e.toks[i.to_u64()].first.to_u64()
+            while c != 0 {
+                if e.toks[c].ty == T_PARA { e.toks[c].ty = T_BLOCK_TEXT }
+                c = e.toks[c].next.to_u64()
+            }
+        }
+    }
+    let id = tok(mut e, Tok { ty: T_LIST, x: kind, fl, n: start, y: st.depth.to_u32() })
+    adopt(mut e, id, r.items[..])
+    if r.end != 0 {
+        insert_at(mut st, r.at, id)
+        return r.end
+    }
+    st.toks.push(id)
+    st.cur
+}
+
+fn list_item(mut e: Eng, mut st: St, mut r: ListRun, kind: u8, k: u64) needs { Py } {
+    let it = r.next
+    r.more = false
+    let end = st.src.b
+    let lead = it.indent + count_chars(e.pool.view_of(), it.mark.a, it.mark.b)
+    let ind: u64 = if lead < 3 { lead } else { 3 }
+    let o = std.bytes.Bytes.new()
+    let width = lead + 1
+    let has_text = lstrip(e.pool.view_of(), it.text).a < it.text.b
+    if has_text {
+        let t = std.bytes.Bytes.with_capacity(it.text.len() + 4)
+        untab(mut t, e.pool.view_of(), it.text.a, it.text.b, lead)
+        let v = t.view_of()
+        let n: u64 = 0
+        while n < v.len() && v[n] == ' ' { n += 1 }
+        let w: u64 = if n >= 5 { 1 } else { n }
+        o.push_bytes(v[w..])
+        o.push_byte('\n')
+        width = lead + w
+    }
+    let blank_before = false
+    let any = false
+    while st.cur < end && e.err == 0 {
+        let d = e.pool.view_of()
+        let p = st.cur
+        let n = next_line(d, p, end)
+        if bmatch(d, B_BLANK, p, n, 3).rule != 0 {
+            o.push_byte('\n')
+            blank_before = true
+            st.cur = n
+            continue
+        }
+        let (at, col) = indent_to(d, p, n, width)
+        if at != NONE {
+            if blank_before && !has_text && !any { break }
+            for _ in 0..col - width { o.push_byte(' ') }
+            untab(mut o, d, at, n, col)
+            if !any && lstrip(d, Sp { a: p, b: n }).a < n { any = true }
+            blank_before = false
+            st.cur = n
+            continue
+        }
+        let b = bmatch(d, B_HR, p, end, ind)
+        if b.rule == 0 {
+            let next = item_match(d, p, end, kind, ind)
+            if next.rule != 0 {
+                r.next = marker(next)
+                r.more = true
+                st.cur = n
+                if blank_before { r.tight = false }
+                break
+            }
+            b = match_set(mut e, mut st, SET_LIST, p, ind)
+            if b.rule == B_LIST { break }
+        }
+        if b.rule != 0 {
+            let idx = st.toks.len()
+            let stop = run(mut e, mut st, b)
+            if e.err != 0 { break }
+            if stop != 0 {
+                r.at = idx
+                r.end = stop
+                break
+            }
+        }
+        if blank_before { break }
+        d = e.pool.view_of()
+        // The line as it stands: the cursor may only move with it.
+        untab(mut o, d, p, n, 0)
+        if !any && lstrip(d, Sp { a: p, b: n }).a < n { any = true }
+        st.cur = n
+    }
+    let (len, nl) = strip_end(o.view_of())
+    let s = put(mut e, o.view_range(0, len))
+    if nl {
+        e.pool.push_byte('\n')
+        s.b += 1
+    }
+    let c = St.new(s, st.depth + 1)
+    if e.cfg.py { new_state(mut e, mut c, st.sid, []) }
+    parse_block(mut e, mut c, k)
+    if r.tight {
+        let paras: u64 = 0
+        for t in c.toks {
+            let ty = e.toks[t.to_u64()].ty
+            if ty == T_BLANK || (ty == T_PY && e.toks[t.to_u64()].x == T_BLANK) { r.tight = false }
+            if ty == T_PARA { paras += 1 }
+        }
+        if paras > 1 { r.tight = false }
+    }
+    let id = tok(mut e, Tok { ty: T_ITEM })
+    adopt(mut e, id, c.toks[..])
+    r.items.push(id)
+}

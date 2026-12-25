@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mistune-blood"
+version = "3.4.0"
+description = "The Markdown parser mistune, rewritten in Blood"
+readme = "README.md"
+license = "BSD-3-Clause"
+license-files = ["LICENSE", "LICENSE.mistune"]
+requires-python = ">=3.10"
+
+[project.scripts]
+mistune-blood = "mistune_blood.__main__:cli"
+
+[tool.setuptools.packages.find]
+include = ["mistune_blood*"]
+
+[tool.setuptools.package-data]
+mistune_blood = ["_core.*", "py.typed"]

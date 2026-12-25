@@ -1,0 +1,2 @@
+/// The parsing and rendering core of mistune-blood, built as a C library.
+Package { name: "mistune", ffi: Ffi { symbols: ["mb_*", "@indirect"] } }

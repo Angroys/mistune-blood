@@ -1,0 +1,282 @@
+/// Tokens and the environment as Python objects, with the keys in the order Python's dicts would have.
+namespace mistune
+
+// What the wrapper hands over in `api`: first functions, then None, True and False, then strings.
+const A_TEXT: u64 = 0
+const A_ERRS: u64 = 1
+const A_DICT: u64 = 2
+const A_SET: u64 = 3
+const A_LIST: u64 = 4
+const A_APPEND: u64 = 5
+const A_NUM: u64 = 6
+const A_DROP: u64 = 7
+const NONE_OBJ: u64 = 8
+const TRUE_OBJ: u64 = 9
+const FALSE_OBJ: u64 = 10
+/// The names of the token types, by their numbers.
+const NAMES: u64 = 11
+const K_TYPE: u64 = 54
+const K_TEXT: u64 = 55
+const K_CHILDREN: u64 = 56
+const K_NEWLINES: u64 = 57
+const K_STYLE: u64 = 58
+const K_ATTRS: u64 = 59
+const K_LEVEL: u64 = 60
+const K_RAW: u64 = 61
+const K_MARKER: u64 = 62
+const K_INFO: u64 = 63
+const K_TIGHT: u64 = 64
+const K_BULLET: u64 = 65
+const K_DEPTH: u64 = 66
+const K_ORDERED: u64 = 67
+const K_START: u64 = 68
+const K_CHECKED: u64 = 69
+const K_ALIGN: u64 = 70
+const K_HEAD: u64 = 71
+const K_INDEX: u64 = 72
+const K_KEY: u64 = 73
+const K_RT: u64 = 74
+const K_TITLE: u64 = 75
+const K_EMPHASIS: u64 = 76
+const K_AUTOLINK: u64 = 77
+const K_URL: u64 = 78
+const K_REF: u64 = 79
+const K_LABEL: u64 = 80
+const K_REF_LINKS: u64 = 81
+const K_REF_ABBRS: u64 = 82
+const K_REF_FOOTNOTES: u64 = 83
+const K_FOOTNOTES: u64 = 84
+const K_PY: u64 = 85
+const V_SETEXT: u64 = 86
+const V_ATX: u64 = 87
+const V_FENCED: u64 = 88
+const V_INDENT: u64 = 89
+const V_LEFT: u64 = 90
+const V_CENTER: u64 = 91
+const V_RIGHT: u64 = 92
+
+fn new_dict(e: Eng) -> u64 needs { Py } { Py.make(e.api[A_DICT]) }
+pub fn new_list(e: Eng) -> u64 needs { Py } { Py.make_list(e.api[A_LIST], 0) }
+pub fn new_num(e: Eng, n: u64) -> u64 needs { Py } { Py.num(e.api[A_NUM], n) }
+pub fn new_text(e: Eng, d: [u8]) -> u64 needs { Py } { Py.text(e.api[A_TEXT], d, e.api[A_ERRS]) }
+pub fn drop_obj(e: Eng, v: u64) needs { Py } { if v != 0 { Py.drop(e.api[A_DROP], v) } }
+
+/// Without memory the error is Python's to raise; it is already set there.
+fn failed(mut e: Eng) { if e.err == 0 { e.err = 1 } }
+
+/// d[k] = v, which the dict then owns.
+fn put_obj(mut e: Eng, d: u64, k: u64, v: u64) needs { Py } {
+    if d == 0 || v == 0 { failed(mut e) } else if Py.set(e.api[A_SET], d, k, v) != 0 { failed(mut e) }
+    drop_obj(e, v)
+}
+/// d[k] = one of the strings and constants of `api`.
+fn put_const(mut e: Eng, d: u64, k: u64, v: u64) needs { Py } {
+    if d == 0 { failed(mut e) } else if Py.set(e.api[A_SET], d, e.api[k], e.api[v]) != 0 { failed(mut e) }
+}
+fn put_text(mut e: Eng, d: u64, k: u64, s: Sp) needs { Py } {
+    let v = new_text(e, e.pool.view_range(s.a, s.b))
+    put_obj(mut e, d, e.api[k], v)
+}
+fn put_num(mut e: Eng, d: u64, k: u64, n: u64) needs { Py } {
+    let v = new_num(e, n)
+    put_obj(mut e, d, e.api[k], v)
+}
+fn put_bool(mut e: Eng, d: u64, k: u64, b: bool) needs { Py } { put_const(mut e, d, k, if b { TRUE_OBJ } else { FALSE_OBJ }) }
+/// Puts an object into a list, which then owns it.
+pub fn add_obj(mut e: Eng, l: u64, v: u64) needs { Py } {
+    if l == 0 || v == 0 { failed(mut e) } else if Py.append(e.api[A_APPEND], l, v) != 0 { failed(mut e) }
+    drop_obj(e, v)
+}
+pub fn add_text(mut e: Eng, l: u64, s: Sp) needs { Py } {
+    let v = new_text(e, e.pool.view_range(s.a, s.b))
+    add_obj(mut e, l, v)
+}
+
+/// `inl` parses text into children; otherwise it stays "text".
+fn put_kids(mut e: Eng, d: u64, t: Tok, inl: bool) needs { Py } {
+    if (t.fl & F_TEXT) != 0 && !inl {
+        put_text(mut e, d, K_TEXT, t.raw)
+        return
+    }
+    let l = new_list(e)
+    if (t.fl & F_TEXT) != 0 {
+        let a = e.toks.len()
+        let b = e.links.len()
+        let c = e.pool.len()
+        for k in inline_of(mut e, t.raw) { add_tok(mut e, l, k, inl) }
+        if e.err == 0 {
+            e.toks.truncate(a)
+            e.links.truncate(b)
+            e.pool.truncate(c)
+        }
+    } else {
+        let c = t.first
+        while c != 0 {
+            add_tok(mut e, l, c, inl)
+            c = e.toks[c.to_u64()].next
+        }
+    }
+    put_obj(mut e, d, e.api[K_CHILDREN], l)
+}
+
+pub fn add_tok(mut e: Eng, l: u64, id: u32, inl: bool) needs { Py } {
+    if e.err != 0 { return }
+    let t = e.toks[id.to_u64()]
+    let d = new_dict(e)
+    if t.ty == T_PY {
+        put_num(mut e, d, K_PY, t.n)
+        add_obj(mut e, l, d)
+        return
+    }
+    put_const(mut e, d, K_TYPE, NAMES + t.ty.to_u64())
+    let text = (t.fl & F_TEXT) != 0 && !inl
+    match t.ty {
+        T_LINEBREAK => {}
+        T_SOFTBREAK => {}
+        T_HR => {}
+        T_BLANK => if (t.fl & F_NEWLINES) != 0 { put_num(mut e, d, K_NEWLINES, t.n) }
+        T_LINK => put_link(mut e, d, t, inl)
+        T_IMAGE => put_link(mut e, d, t, inl)
+        T_HEADING => {
+            if text { put_kids(mut e, d, t, inl) }
+            let setext = (t.fl & F_SETEXT) != 0
+            if setext { put_const(mut e, d, K_STYLE, V_SETEXT) }
+            let a = new_dict(e)
+            put_num(mut e, a, K_LEVEL, t.n)
+            put_obj(mut e, d, e.api[K_ATTRS], a)
+            if !setext { put_const(mut e, d, K_STYLE, V_ATX) }
+            if !text { put_kids(mut e, d, t, inl) }
+        }
+        T_CODE => {
+            put_text(mut e, d, K_RAW, t.raw)
+            if (t.fl & F_FENCED) != 0 {
+                let l = e.links[t.y.to_u64()]
+                put_const(mut e, d, K_STYLE, V_FENCED)
+                put_text(mut e, d, K_MARKER, l.label)
+                if (t.fl & F_INFO) != 0 {
+                    let a = new_dict(e)
+                    put_text(mut e, a, K_INFO, l.url)
+                    put_obj(mut e, d, e.api[K_ATTRS], a)
+                }
+            } else { put_const(mut e, d, K_STYLE, V_INDENT) }
+        }
+        T_LIST => {
+            put_kids(mut e, d, t, inl)
+            put_bool(mut e, d, K_TIGHT, (t.fl & F_TIGHT) != 0)
+            let c: [u8; 1] = [t.x]
+            let v = new_text(e, c)
+            put_obj(mut e, d, e.api[K_BULLET], v)
+            let a = new_dict(e)
+            put_num(mut e, a, K_DEPTH, t.y.to_u64())
+            put_bool(mut e, a, K_ORDERED, (t.fl & F_ORDERED) != 0)
+            if (t.fl & F_START) != 0 { put_num(mut e, a, K_START, t.n) }
+            put_obj(mut e, d, e.api[K_ATTRS], a)
+        }
+        T_TASK => {
+            put_kids(mut e, d, t, inl)
+            let a = new_dict(e)
+            put_bool(mut e, a, K_CHECKED, (t.fl & F_CHECKED) != 0)
+            put_obj(mut e, d, e.api[K_ATTRS], a)
+        }
+        T_CELL => {
+            if text { put_kids(mut e, d, t, inl) }
+            let a = new_dict(e)
+            put_const(mut e, a, K_ALIGN, if t.x == 0 { NONE_OBJ } else { V_LEFT + (t.x - 1).to_u64() })
+            put_bool(mut e, a, K_HEAD, (t.fl & F_HEAD) != 0)
+            put_obj(mut e, d, e.api[K_ATTRS], a)
+            if !text { put_kids(mut e, d, t, inl) }
+        }
+        T_FNREF => {
+            put_text(mut e, d, K_RAW, t.raw)
+            let a = new_dict(e)
+            put_num(mut e, a, K_INDEX, t.n)
+            put_obj(mut e, d, e.api[K_ATTRS], a)
+        }
+        T_FN => {
+            put_kids(mut e, d, t, inl)
+            let a = new_dict(e)
+            put_text(mut e, a, K_KEY, t.raw)
+            put_num(mut e, a, K_INDEX, t.n)
+            put_obj(mut e, d, e.api[K_ATTRS], a)
+        }
+        T_RUBY => {
+            put_text(mut e, d, K_RAW, t.raw)
+            put_attr(mut e, d, K_RT, t)
+        }
+        T_ABBR => {
+            put_kids(mut e, d, t, inl)
+            put_attr(mut e, d, K_TITLE, t)
+        }
+        _ => if (t.fl & (F_KIDS | F_TEXT)) != 0 { put_kids(mut e, d, t, inl) } else { put_text(mut e, d, K_RAW, t.raw) }
+    }
+    // Marks that only last until the text is finished.
+    if (t.fl & F_NOEMPH) != 0 { put_const(mut e, d, K_EMPHASIS, FALSE_OBJ) }
+    if (t.fl & F_AUTO) != 0 { put_text(mut e, d, K_AUTOLINK, e.links[t.y.to_u64()].auto) }
+    add_obj(mut e, l, d)
+}
+
+/// attrs with one text, which is kept as a title.
+fn put_attr(mut e: Eng, d: u64, k: u64, t: Tok) needs { Py } {
+    let a = new_dict(e)
+    put_text(mut e, a, k, e.links[t.y.to_u64()].title)
+    put_obj(mut e, d, e.api[K_ATTRS], a)
+}
+
+fn put_link(mut e: Eng, d: u64, t: Tok, inl: bool) needs { Py } {
+    put_kids(mut e, d, t, inl)
+    let l = e.links[t.y.to_u64()]
+    let a = new_dict(e)
+    put_text(mut e, a, K_URL, l.url)
+    if l.title.has() { put_text(mut e, a, K_TITLE, l.title) } else if (t.fl & F_TITLE) != 0 { put_const(mut e, a, K_TITLE, NONE_OBJ) }
+    put_obj(mut e, d, e.api[K_ATTRS], a)
+    if (t.fl & F_LABEL) != 0 {
+        put_text(mut e, d, K_REF, l.key)
+        put_text(mut e, d, K_LABEL, l.label)
+    }
+}
+
+/// The environment, with the keys that would exist.
+pub fn env_obj(mut e: Eng) -> u64 needs { Py } {
+    let v = e.env
+    let env = new_dict(e)
+    let refs = new_dict(e)
+    for i in 0..e.envs[v].refs.keys.len() {
+        let l = e.envs[v].refs.vals[i]
+        let a = new_dict(e)
+        put_text(mut e, a, K_URL, l.url)
+        put_text(mut e, a, K_LABEL, l.label)
+        if l.title.has() { put_text(mut e, a, K_TITLE, l.title) }
+        put_keyed(mut e, refs, e.envs[v].refs.keys[i], a)
+    }
+    put_obj(mut e, env, e.api[K_REF_LINKS], refs)
+    if e.envs[v].abbrs.keys.len() > 0 {
+        let m = new_dict(e)
+        for i in 0..e.envs[v].abbrs.keys.len() { put_pair(mut e, m, e.envs[v].abbrs.keys[i], e.envs[v].abbrs.vals[i].url) }
+        put_obj(mut e, env, e.api[K_REF_ABBRS], m)
+    }
+    if e.envs[v].foots.keys.len() > 0 {
+        let m = new_dict(e)
+        for i in 0..e.envs[v].foots.keys.len() { put_pair(mut e, m, e.envs[v].foots.keys[i], e.envs[v].foots.vals[i].url) }
+        put_obj(mut e, env, e.api[K_REF_FOOTNOTES], m)
+    }
+    if e.envs[v].notes.len() > 0 {
+        let l = new_list(e)
+        for i in 0..e.envs[v].notes.len() { add_text(mut e, l, e.envs[v].foots.keys[e.envs[v].notes[i]]) }
+        put_obj(mut e, env, e.api[K_FOOTNOTES], l)
+    }
+    env
+}
+fn put_keyed(mut e: Eng, d: u64, key: Sp, v: u64) needs { Py } {
+    let k = new_text(e, e.pool.view_range(key.a, key.b))
+    if k == 0 {
+        failed(mut e)
+        drop_obj(e, v)
+        return
+    }
+    put_obj(mut e, d, k, v)
+    drop_obj(e, k)
+}
+fn put_pair(mut e: Eng, d: u64, key: Sp, s: Sp) needs { Py } {
+    let v = new_text(e, e.pool.view_range(s.a, s.b))
+    put_keyed(mut e, d, key, v)
+}

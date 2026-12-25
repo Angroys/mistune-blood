@@ -1,0 +1,887 @@
+/// The block parser: lines to a tree of blocks.
+namespace mistune
+
+/// One source being parsed. Positions are places in the pool.
+pub struct St {
+    pub src: Sp
+    pub cur: u64
+    pub toks: Vec<u32>
+    pub depth: u64
+    /// Where lazy continuation lines start, sorted.
+    pub lazy: Vec<u64>
+    /// The blank line found last, and from where it was looked for.
+    pub bl_from: u64
+    pub bl_at: u64
+    /// The number of this state in Python, or 0.
+    pub sid: u64
+    /// How many tokens the Python state has as they are here.
+    pub synced: u64
+    /// Per Python rule: where it matches next; 0 is not looked up.
+    pub next: Vec<u64>
+}
+
+/// Tokens from `i` on differ from Python's.
+@inline
+pub fn stale(mut st: St, i: u64) { if st.synced > i { st.synced = i } }
+
+pub fn St.new(src: Sp, depth: u64) -> St {
+    St { src, cur: src.a, toks: [], depth, lazy: [], bl_from: NONE, bl_at: 0, sid: 0, synced: 0, next: [] }
+}
+
+/// How deep sources may nest before the C stack is at risk.
+const MAX_LEVEL: u64 = 300
+
+pub fn last(st: St) -> u32 { if st.toks.len() == 0 { 0 } else { st.toks[st.toks.len() - 1] } }
+
+/// The last token if it is a paragraph, or 0.
+pub fn last_para(e: Eng, st: St) -> u32 {
+    let t = last(st)
+    if t != 0 && e.toks[t.to_u64()].ty == T_PARA { t } else { 0 }
+}
+
+/// Adds text to a paragraph. A copy at the end of the pool is given room to grow.
+pub fn para_grow(mut e: Eng, t: u32, s: Sp) {
+    let i = t.to_u64()
+    let r = e.toks[i].raw
+    let cap = e.toks[i].n
+    if r.b == s.a && cap == 0 {
+        e.toks[i].raw = Sp { a: r.a, b: s.b }
+        return
+    }
+    if cap != 0 && r.b + s.len() <= cap {
+        e.pool.copy_within(r.b, s.a, s.len())
+        e.toks[i].raw = Sp { a: r.a, b: r.b + s.len() }
+        return
+    }
+    let n = r.len() + s.len()
+    let a = e.pool.len()
+    e.pool.resize(a + n * 2, 0)
+    e.pool.copy_within(a, r.a, r.len())
+    e.pool.copy_within(a + r.len(), s.a, s.len())
+    e.toks[i].raw = Sp { a, b: a + n }
+    e.toks[i].n = a + n * 2
+}
+
+pub fn add_para(mut e: Eng, mut st: St, s: Sp) {
+    let t = last_para(e, st)
+    if t != 0 {
+        stale(mut st, st.toks.len() - 1)
+        para_grow(mut e, t, s)
+    } else {
+        let id = tok(mut e, Tok { ty: T_PARA, fl: F_TEXT, raw: s })
+        st.toks.push(id)
+    }
+}
+
+/// Gives the rest of the line to the paragraph before it: where that ends, or 0 without one.
+fn append_para(mut e: Eng, mut st: St) -> u64 {
+    let t = last_para(e, st)
+    if t == 0 { return 0 }
+    let n = next_line(e.pool.view_of(), st.cur, st.src.b)
+    stale(mut st, st.toks.len() - 1)
+    para_grow(mut e, t, Sp { a: st.cur, b: n })
+    n
+}
+
+fn push(mut e: Eng, mut st: St, t: Tok) {
+    let id = tok(mut e, t)
+    st.toks.push(id)
+}
+
+fn prepend(mut st: St, id: u32) {
+    let n = st.toks.len()
+    insert_at(mut st, if n == 0 { 0 } else { n - 1 }, id)
+}
+fn insert_at(mut st: St, at: u64, id: u32) {
+    stale(mut st, at)
+    st.toks.push(id)
+    let i = st.toks.len() - 1
+    while i > at {
+        st.toks[i] = st.toks[i - 1]
+        i -= 1
+    }
+    st.toks[i] = id
+}
+
+/// The first rule of set `k` that matches the line at `p`.
+pub fn match_any(e: Eng, k: u64, p: u64, end: u64) -> M {
+    let d = e.pool.view_of()
+    if ascii_alpha(d[p]) && !e.cfg.letters[k] { return NO }
+    for r in e.cfg.sets[k] {
+        let m = bmatch(d, r, p, end, 3)
+        if m.rule != 0 { return m }
+    }
+    NO
+}
+
+fn plain_start(d: [u8], p: u64) -> bool {
+    let h = decode(d, p)
+    if h.c < 128 { ascii_alnum(d[p]) && !(d[p] >= '0' && d[p] <= '9') } else { !is_space(h.c) && !is_digit(h.c) }
+}
+
+pub fn parse_block(mut e: Eng, mut st: St, k: u64) needs { Py } {
+    if e.level >= MAX_LEVEL {
+        if e.err == 0 { e.err = 4 }
+        return
+    }
+    e.level += 1
+    let code = false
+    for r in e.cfg.sets[k] { if r == B_INDENT { code = true } }
+    let end = st.src.b
+    // Lines after one that starts with punctuation and is nothing special go by the order of the rules alone.
+    let search = false
+    let run_on = false
+    while st.cur < end && e.err == 0 {
+        let p = st.cur
+        if code && !search && is_code_line(e.pool.view_of(), p, end) {
+            run_on = false
+            let n = append_para(mut e, mut st)
+            st.cur = if n != 0 { n } else { indented(mut e, mut st) }
+            continue
+        }
+        // Only a rule of Python's can stop inside a line, where none of ours starts.
+        let inside = p > st.src.a && e.pool.byte(p - 1) != '\n'
+        let m = if e.cfg.py { match_py(mut e, mut st, k, p, inside) } else if inside { NO } else { match_any(e, k, p, end) }
+        if m.rule != 0 {
+            search = false
+            run_on = false
+            let n = run(mut e, mut st, m)
+            if n != 0 {
+                st.cur = n
+                continue
+            }
+        }
+        if e.err != 0 { break }
+        let n = next_line(e.pool.view_of(), st.cur, end)
+        if m.rule == 0 && !search {
+            // A paragraph that starts with a letter is read line by line up to a blank one.
+            if !run_on { run_on = plain_start(e.pool.view_of(), p) } else if lstrip(e.pool.view_of(), Sp { a: p, b: n }).a == n { run_on = false }
+            search = !run_on
+        }
+        // A Python rule may also match inside the line.
+        if e.cfg.py && m.rule == 0 && search {
+            let i = match_inside(mut e, mut st, k, p, n)
+            if i.rule != 0 {
+                search = false
+                add_para(mut e, mut st, Sp { a: p, b: i.a })
+                st.cur = i.a
+                let x = run(mut e, mut st, i)
+                if x != 0 {
+                    st.cur = x
+                    continue
+                }
+            }
+        }
+        let s = Sp { a: st.cur, b: n }
+        add_para(mut e, mut st, s)
+        st.cur = n
+    }
+    e.level -= 1
+}
+
+/// Runs the parse function of a match: the next position, or 0 if it declined.
+pub fn run(mut e: Eng, mut st: St, m: M) -> u64 needs { Py } {
+    if m.rule >= 32 || e.cfg.how[m.rule.to_u64()] { run_py(mut e, mut st, m) } else { run_own(mut e, mut st, m) }
+}
+
+/// The same, but with the function that is written here even if Python has replaced it.
+pub fn run_own(mut e: Eng, mut st: St, m: M) -> u64 needs { Py } {
+    match m.rule {
+        B_BLANK => {
+            let nl: u64 = 0
+            if st.cur == st.src.a { nl = std.bytes.count_byte(e.pool.view_range(m.a, m.b), '\n') }
+            push(mut e, mut st, Tok { ty: T_BLANK, n: nl, fl: if nl > 0 { F_NEWLINES } else { 0 } })
+            m.b
+        }
+        B_HR => {
+            push(mut e, mut st, Tok { ty: T_HR })
+            m.b + 1
+        }
+        B_INDENT => {
+            let n = append_para(mut e, mut st)
+            if n != 0 { n } else { indented(mut e, mut st) }
+        }
+        B_FENCED => fenced(mut e, mut st, m)
+        B_ATX => atx(mut e, mut st, m)
+        B_SETEX => setext(mut e, mut st, m)
+        B_REF => ref_link(mut e, mut st, m)
+        B_QUOTE => quote(mut e, mut st)
+        B_LIST => list(mut e, mut st, m)
+        B_BHTML => html(mut e, mut st, m)
+        B_RHTML => html(mut e, mut st, m)
+        B_TABLE => table(mut e, mut st, m, true)
+        B_NPTABLE => table(mut e, mut st, m, false)
+        B_DEF => def_list(mut e, mut st)
+        B_FOOT => {
+            let key = put_key(mut e, m.g1)
+            foot_add(mut e, key, m.g2)
+            m.b
+        }
+        B_ABBR => {
+            let s = strip(e.pool.view_of(), m.g2)
+            abbr_add(mut e, m.g1, s)
+            push(mut e, mut st, Tok { ty: T_BLANK })
+            m.b + 1
+        }
+        B_MATH => {
+            push(mut e, mut st, Tok { ty: T_BMATH, raw: m.g1 })
+            m.b
+        }
+        _ => 0
+    }
+}
+
+fn indented(mut e: Eng, mut st: St) -> u64 {
+    let end = st.src.b
+    let d = e.pool.view_of()
+    let p = next_line(d, st.cur, end)
+    while p < end {
+        let n = next_line(d, p, end)
+        if !is_code_line(d, p, end) && lstrip(d, Sp { a: p, b: n }).a < n { break }
+        p = n
+    }
+    let t = std.bytes.Bytes.with_capacity(p - st.cur)
+    expand_tabs(mut t, e.pool.view_range(st.cur, p), 4, false)
+    let o = std.bytes.Bytes.with_capacity(t.len())
+    trim_lines(mut o, t.view_of(), 4, false)
+    let s = put(mut e, o.view_of())
+    s = trim_nl(e.pool.view_of(), s)
+    push(mut e, mut st, Tok { ty: T_CODE, raw: s })
+    p
+}
+fn trim_nl(d: [u8], s: Sp) -> Sp {
+    let a = s.a
+    let b = s.b
+    while a < b && d[a] == '\n' { a += 1 }
+    while b > a && d[b - 1] == '\n' { b -= 1 }
+    Sp { a, b }
+}
+
+fn fenced(mut e: Eng, mut st: St, m: M) -> u64 {
+    let d = e.pool.view_of()
+    let end = st.src.b
+    let c = d[m.g2.a]
+    if c == '`' && m.g3.a < m.g3.b && std.bytes.find_byte(d, m.g3.a, m.g3.b, '`') < m.g3.b { return 0 }
+    let p = if m.b < end { m.b + 1 } else { end }
+    let from = p
+    let stop = end
+    let next = end
+    while p < end {
+        let q = p
+        while q < end && q - p < 3 && d[q] == ' ' { q += 1 }
+        let r = q
+        while r < end && d[r] == c { r += 1 }
+        if r - q >= m.g2.len() {
+            let f = skip_blank(d, r, end)
+            if f == end || d[f] == '\n' {
+                stop = p
+                next = if f < end { f + 1 } else { f }
+                break
+            }
+        }
+        p = next_line(d, p, end)
+    }
+    let raw = Sp { a: from, b: stop }
+    if m.g1.len() > 0 && raw.len() > 0 {
+        let o = std.bytes.Bytes.with_capacity(raw.len())
+        trim_lines(mut o, e.pool.view_range(raw.a, raw.b), m.g1.len(), false)
+        raw = put(mut e, o.view_of())
+    }
+    let k = Lk { label: m.g2 }
+    let fl = F_FENCED
+    if m.g3.len() > 0 {
+        let u = put_unescaped(mut e, m.g3)
+        k.url = strip(e.pool.view_of(), u)
+        fl = fl | F_INFO
+    }
+    e.links.push(k)
+    let y = (e.links.len() - 1).to_u32()
+    push(mut e, mut st, Tok { ty: T_CODE, raw, fl, y })
+    next
+}
+
+fn atx(mut e: Eng, mut st: St, m: M) -> u64 {
+    let d = e.pool.view_of()
+    let s = m.g2
+    while s.a < s.b && (ascii_ws(d[s.a]) || d[s.a] == 11) { s.a += 1 }
+    while s.b > s.a && (ascii_ws(d[s.b - 1]) || d[s.b - 1] == 11) { s.b -= 1 }
+    // (\s+|^)#+\s*$
+    let r = rstrip(d, s)
+    let h = r.b
+    while h > s.a && d[h - 1] == '#' { h -= 1 }
+    if h < r.b {
+        if h == s.a { s = Sp { a: s.a, b: s.a } } else {
+            let w = rstrip(d, Sp { a: s.a, b: h })
+            if w.b < h { s = w }
+        }
+    }
+    push(mut e, mut st, Tok { ty: T_HEADING, raw: s, fl: F_TEXT, n: m.g1.len() })
+    m.b + 1
+}
+
+fn is_lazy(st: St, p: u64) -> bool {
+    let lo: u64 = 0
+    let hi = st.lazy.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if st.lazy[m] < p { lo = m + 1 } else { hi = m }
+    }
+    lo < st.lazy.len() && st.lazy[lo] == p
+}
+
+fn setext(mut e: Eng, mut st: St, m: M) -> u64 needs { Py } {
+    if is_lazy(st, st.cur) { return 0 }
+    let t = last_para(e, st).to_u64()
+    if t != 0 {
+        stale(mut st, st.toks.len() - 1)
+        e.toks[t].ty = T_HEADING
+        e.toks[t].fl = F_TEXT | F_SETEXT
+        e.toks[t].n = if e.pool.byte(m.g1.a) == '=' { 1 } else { 2 }
+        return m.b + 1
+    }
+    let r = match_set(mut e, mut st, SET_SETEXT, st.cur, 3)
+    if r.rule == 0 { 0 } else { run(mut e, mut st, r) }
+}
+
+/// The first blank line at or after `p`, or the end.
+fn blank_after(e: Eng, mut st: St, p: u64) -> u64 {
+    if st.bl_from != NONE && st.bl_from <= p && p <= st.bl_at { return st.bl_at }
+    let d = e.pool.view_of()
+    let end = st.src.b
+    let i = next_line(d, p, end)
+    while i < end {
+        let j = i
+        while j < end && (blank(d[j]) || d[j] == 11 || d[j] == 12) { j += 1 }
+        if j < end && d[j] == '\n' { break }
+        i = next_line(d, j, end)
+    }
+    st.bl_from = p
+    st.bl_at = i
+    i
+}
+
+/// [ \t]*\n at `p`: the place after it, or 0.
+fn blank_to_line(d: [u8], p: u64, end: u64) -> u64 {
+    let i = skip_blank(d, p, end)
+    if i < end && d[i] == '\n' { i + 1 } else { 0 }
+}
+
+fn ref_link(mut e: Eng, mut st: St, m: M) -> u64 needs { Py } {
+    let n = append_para(mut e, mut st)
+    if n != 0 { return n }
+    let end = st.src.b
+    let key = put_key(mut e, m.g1)
+    if key.len() == 0 { return 0 }
+    let h = link_href(e.pool.view_of(), m.b, end, true, e.cfg.max_block)
+    if h.end == NONE { return 0 }
+    let max = blank_after(e, mut st, h.end)
+    let t = link_title(e.pool.view_of(), h.end, max)
+    let title = NIL
+    let next: u64 = 0
+    if t.end != NONE {
+        next = blank_to_line(e.pool.view_of(), t.end, end)
+        if next != 0 { title = t.s }
+    }
+    if next == 0 { next = blank_to_line(e.pool.view_of(), h.end, end) }
+    if next == 0 { return 0 }
+    if !ref_has(mut e, key) {
+        let u = put_unescaped(mut e, h.s)
+        let url = put_url(mut e, u)
+        if title.has() { title = if title.len() > 0 { put_unescaped(mut e, title) } else { NIL } }
+        ref_add(mut e, key, Lk { url, title, label: m.g1 })
+    }
+    next
+}
+
+/// The text of a quote and what stopped it.
+pub struct Quote { pub text: std.bytes.Bytes, pub end: u64, pub lazy: Vec<u64> }
+
+/// Adds the line at `p` without its marker. False if it has none.
+fn quote_line(mut o: std.bytes.Bytes, d: [u8], p: u64, end: u64) -> bool {
+    let q = p
+    while q < end && q - p < 3 && d[q] == ' ' { q += 1 }
+    if q >= end || d[q] != '>' { return false }
+    q += 1
+    let e = next_line(d, q, end)
+    let k: u64 = 0
+    while k < 3 && q + k < e && d[q + k] == ' ' { k += 1 }
+    if q + k < e && d[q + k] == '\t' {
+        // expanded to three columns, less the one that belongs to the marker
+        o.push_str("  ")
+        q += k + 1
+    } else if k > 0 { q += 1 }
+    o.push_bytes(d[q..e])
+    true
+}
+
+pub fn extract_quote(mut e: Eng, mut st: St) -> Quote needs { Py } {
+    let end = st.src.b
+    let t = std.bytes.Bytes.new()
+    let lazy: Vec<u64> = []
+    let stop: u64 = 0
+    let _ = quote_line(mut t, e.pool.view_of(), st.cur, end)
+    let v = t.view_of()
+    let strict = v.len() > 0 && (bmatch(v, B_BLANK, 0, v.len(), 3).rule != 0 || is_code_line(v, 0, v.len()) || bmatch(v, B_FENCED, 0, v.len(), 3).rule != 0)
+    st.cur = next_line(e.pool.view_of(), st.cur, end)
+    let blank_before = false
+    while st.cur < end && e.err == 0 {
+        let from = t.len()
+        if quote_line(mut t, e.pool.view_of(), st.cur, end) {
+            blank_before = lstrip(t.view_of(), Sp { a: from, b: t.len() }).a == t.len()
+            st.cur = next_line(e.pool.view_of(), st.cur, end)
+            continue
+        }
+        if strict || blank_before { break }
+        let m = match_set(mut e, mut st, SET_QUOTE, st.cur, 3)
+        if m.rule != 0 {
+            stop = run(mut e, mut st, m)
+            if stop != 0 { break }
+        }
+        lazy.push(from)
+        let n = next_line(e.pool.view_of(), st.cur, end)
+        expand_tabs(mut t, e.pool.view_range(st.cur, n), 3, false)
+        st.cur = n
+    }
+    chars_of(t.view_of(), mut lazy)
+    let o = std.bytes.Bytes.with_capacity(t.len())
+    expand_tabs(mut o, t.view_of(), 4, true)
+    Quote { text: move o, end: stop, lazy: move lazy }
+}
+
+/// The lists of rules that end a quote's lazy line and a list item, and those a lone "---" may be.
+pub const SET_QUOTE: u64 = 6
+pub const SET_LIST: u64 = 7
+pub const SET_SETEXT: u64 = 8
+
+/// The first rule of a set that matches at `p`, with `ind` spaces of indentation allowed.
+pub fn match_set(mut e: Eng, mut st: St, k: u64, p: u64, ind: u64) -> M needs { Py } {
+    let n = e.cfg.sets[k].len()
+    for i in 0..n {
+        let r = e.cfg.sets[k][i]
+        let m = if r >= 32 { match_at(mut e, st, r, p, ind) } else { bmatch(e.pool.view_of(), r, p, st.src.b, ind) }
+        if m.rule != 0 { return m }
+    }
+    NO
+}
+
+/// Turns sorted byte offsets into character offsets.
+fn chars_of(d: [u8], mut at: Vec<u64>) {
+    let p: u64 = 0
+    let n: u64 = 0
+    for i in 0..at.len() {
+        n += count_chars(d, p, at[i])
+        p = at[i]
+        at[i] = n
+    }
+}
+/// And back, to places in the pool.
+fn bytes_of(d: [u8], s: Sp, mut at: Vec<u64>) {
+    let p = s.a
+    let n: u64 = 0
+    for i in 0..at.len() {
+        let k = at[i]
+        while n < k && p < s.b {
+            p += decode(d, p).n
+            n += 1
+        }
+        at[i] = if n == k { p } else { NONE }
+    }
+}
+
+fn has_rule(e: Eng, k: u64, r: u8) -> bool {
+    for x in e.cfg.sets[k] { if x == r { return true } }
+    false
+}
+
+/// !... on every line, but for one empty line at the end.
+fn is_spoiler(d: [u8]) -> bool {
+    let p: u64 = 0
+    while p < d.len() {
+        if p > 0 && p + 1 == d.len() && d[p] == '\n' { return true }
+        let q = p
+        while q < d.len() && q - p < 3 && d[q] == ' ' { q += 1 }
+        if q >= d.len() || d[q] != '!' { return false }
+        p = next_line(d, q, d.len())
+    }
+    d.len() > 0
+}
+
+fn quote(mut e: Eng, mut st: St) -> u64 needs { Py } {
+    let q = extract_quote(mut e, mut st)
+    let ty = T_QUOTE
+    let deep = st.depth + 1 >= e.cfg.max_block
+    let k: u64 = if deep { 3 } else { 1 }
+    let s = Sp { a: 0, b: 0 }
+    if e.cfg.spoiler {
+        if deep {
+            k = 5
+            if !has_rule(e, 1, B_QUOTE) {
+                e.err = 5
+                return 0
+            }
+        }
+        let v = q.text.view_of()
+        if v.len() == 0 || v[v.len() - 1] != '\n' { q.text.push_byte('\n') }
+        if st.depth == 0 && is_spoiler(q.text.view_of()) {
+            ty = T_BSPOIL
+            let o = std.bytes.Bytes.with_capacity(q.text.len())
+            let d = q.text.view_of()
+            let p: u64 = 0
+            while p < d.len() {
+                if d[p] != '\n' {
+                    while d[p] != '!' { p += 1 }
+                    p += 1
+                    if p < d.len() && d[p] == ' ' { p += 1 }
+                }
+                let n = next_line(d, p, d.len())
+                o.push_bytes(d[p..n])
+                p = n
+            }
+            s = put(mut e, o.view_of())
+        } else { s = put(mut e, q.text.view_of()) }
+    } else { s = put(mut e, q.text.view_of()) }
+    let c = St.new(s, st.depth + 1)
+    let lz: Vec<u64> = []
+    if e.cfg.py { for x in q.lazy { lz.push(x) } }
+    if q.lazy.len() > 0 {
+        bytes_of(e.pool.view_of(), s, mut q.lazy)
+        for x in q.lazy { c.lazy.push(x) }
+    }
+    if e.cfg.py { new_state(mut e, mut c, st.sid, lz[..]) }
+    parse_block(mut e, mut c, k)
+    let id = tok(mut e, Tok { ty })
+    adopt(mut e, id, c.toks[..])
+    if q.end != 0 {
+        prepend(mut st, id)
+        return q.end
+    }
+    st.toks.push(id)
+    st.cur
+}
+
+fn html_to(mut e: Eng, mut st: St, w: [u8], from: u64) -> u64 {
+    let d = e.pool.view_of()
+    let end = st.src.b
+    let k = if from < end { std.bytes.find(d, from, end, w) } else { end }
+    let n = if k < end { next_line(d, k, end) } else { end }
+    push(mut e, mut st, Tok { ty: T_HTML, raw: Sp { a: st.cur, b: n } })
+    if k < end { st.cur = k }
+    n
+}
+
+fn html_to_blank(mut e: Eng, mut st: St) -> u64 {
+    let n = blank_after(e, mut st, st.cur)
+    push(mut e, mut st, Tok { ty: T_HTML, raw: Sp { a: st.cur, b: n } })
+    n
+}
+
+fn html(mut e: Eng, mut st: St, m: M) -> u64 {
+    let d = e.pool.view_of()
+    let end = st.src.b
+    let p = m.a
+    while d[p] == ' ' { p += 1 }
+    if starts(d, p, m.b, "<!--") { return html_to(mut e, mut st, b"-->", m.b) }
+    if starts(d, p, m.b, "<?") { return html_to(mut e, mut st, b"?>", m.b) }
+    if starts(d, p, m.b, "<![CDATA[") { return html_to(mut e, mut st, b"]]>", m.b) }
+    if starts(d, p, m.b, "<!") { return html_to(mut e, mut st, b">", m.b) }
+    let close = d[p + 1] == '/'
+    let a = if close { p + 2 } else { p + 1 }
+    let b = a
+    while b < m.b && (ascii_alnum(d[b]) || d[b] == '-') { b += 1 }
+    if !close && is_pre_tag(d[a..b], true) {
+        let w = std.bytes.Bytes.new()
+        w.push_str("</")
+        for i in a..b { w.push_byte(if d[i] < 'a' && d[i] >= 'A' { d[i] + 32 } else { d[i] }) }
+        w.push_byte('>')
+        return html_to(mut e, mut st, w.view_of(), m.b)
+    }
+    if is_block_tag(d[a..b], true) { return html_to_blank(mut e, mut st) }
+    let n = append_para(mut e, mut st)
+    if n != 0 { return n }
+    d = e.pool.view_of()
+    let le = next_line(d, st.cur, end)
+    let ok = if close { tag_close(d, m.b, le, true) != NONE } else { tag_rest(d, m.b, le, true) != NONE }
+    if ok { html_to_blank(mut e, mut st) } else { 0 }
+}
+
+// ---- tables ----
+
+/// The cells' part of a table line; `a` is NONE if it is not one.
+fn row_text(d: [u8], p: u64, end: u64, pipes: bool) -> Sp {
+    let e = eol(d, p, end)
+    while e > p && blank(d[e - 1]) { e -= 1 }
+    if !pipes {
+        return if e > p && std.bytes.find_byte(d, p, e, '|') < e { Sp { a: p, b: e } } else { NIL }
+    }
+    let a = p
+    while a < e && d[a] == ' ' { a += 1 }
+    if a >= e || d[a] != '|' || d[e - 1] != '|' { return NIL }
+    if a + 1 >= e { Sp { a, b: a } } else { Sp { a: a + 1, b: e - 1 } }
+}
+
+fn cells(d: [u8], s: Sp) -> Vec<Sp> {
+    let v: Vec<Sp> = []
+    let from = s.a
+    let slashes: u64 = 0
+    for p in s.a..s.b {
+        if d[p] == '|' && slashes % 2 == 0 {
+            v.push(strip(d, Sp { a: from, b: p }))
+            from = p + 1
+        }
+        slashes = if d[p] == '\\' { slashes + 1 } else { 0 }
+    }
+    v.push(strip(d, Sp { a: from, b: s.b }))
+    v
+}
+
+/// 0 none, 1 left, 2 center, 3 right, 9 not a delimiter cell.
+fn align_of(d: [u8], s: Sp) -> u8 {
+    if s.len() == 0 { return 0 }
+    let l = d[s.a] == ':'
+    let a = if l { s.a + 1 } else { s.a }
+    let b = s.b
+    let r = b > a && d[b - 1] == ':'
+    if r { b -= 1 }
+    if a >= b { return 9 }
+    for i in a..b { if d[i] != '-' { return 9 } }
+    if l && r { 2 } else if l { 1 } else if r { 3 } else { 0 }
+}
+
+fn row(mut e: Eng, c: Vec<Sp>, al: Vec<u8>, head: bool) -> u32 {
+    let id = tok(mut e, Tok { ty: if head { T_THEAD } else { T_TROW }, fl: F_KIDS, dep: 1 })
+    let n = c.len()
+    for i in 0..n {
+        let next = if i + 1 < n { (e.toks.len() + 1).to_u32() } else { 0 }
+        let _ = tok(mut e, Tok { ty: T_CELL, x: al[i], raw: c[i], fl: if head { F_TEXT | F_HEAD } else { F_TEXT }, next })
+    }
+    e.toks[id.to_u64()].first = id + 1
+    e.toks[id.to_u64()].last = id + n.to_u32()
+    id
+}
+
+fn bad_table(mut e: Eng, mut st: St, from: u64) -> u64 {
+    let end = st.src.b
+    let p = from
+    while p < end && row_text(e.pool.view_of(), p, end, true).has() { p = next_line(e.pool.view_of(), p, end) }
+    let s = Sp { a: st.cur, b: p }
+    add_para(mut e, mut st, s)
+    p
+}
+
+fn table(mut e: Eng, mut st: St, m: M, pipes: bool) -> u64 {
+    let end = st.src.b
+    let p = m.b
+    let h = row_text(e.pool.view_of(), m.a, end, pipes)
+    if !h.has() { return 0 }
+    let a = row_text(e.pool.view_of(), p, end, pipes)
+    if !a.has() { return 0 }
+    p = next_line(e.pool.view_of(), p, end)
+    let hc = cells(e.pool.view_of(), h)
+    let ac = cells(e.pool.view_of(), a)
+    let al: Vec<u8> = []
+    let ok = hc.len() == ac.len()
+    if ok {
+        for s in ac {
+            let x = align_of(e.pool.view_of(), s)
+            if x == 9 { ok = false }
+            al.push(x)
+        }
+    }
+    if !ok { return if pipes { bad_table(mut e, mut st, p) } else { 0 } }
+    let mark = e.toks.len()
+    let head = row(mut e, hc, al, true)
+    let rows: Vec<u32> = []
+    while p < end {
+        let s = row_text(e.pool.view_of(), p, end, pipes)
+        if !s.has() { break }
+        p = next_line(e.pool.view_of(), p, end)
+        let c = cells(e.pool.view_of(), s)
+        if c.len() != al.len() {
+            e.toks.truncate(mark)
+            return if pipes { bad_table(mut e, mut st, p) } else { 0 }
+        }
+        rows.push(row(mut e, c, al, false))
+    }
+    let body = tok(mut e, Tok { ty: T_TBODY })
+    adopt(mut e, body, rows[..])
+    let t = tok(mut e, Tok { ty: T_TABLE })
+    adopt(mut e, t, [head, body])
+    st.toks.push(t)
+    p
+}
+
+// ---- definition lists ----
+
+fn dd_start(d: [u8], p: u64, end: u64) -> bool { p < end && bmatch(d, B_DEF, p, end, 3).rule != 0 }
+fn line_blank(d: [u8], p: u64, n: u64) -> bool { lstrip(d, Sp { a: p, b: n }).a == n }
+
+fn def_tail(d: [u8], from: u64, end: u64) -> u64 {
+    let p = from
+    while p < end {
+        let n = next_line(d, p, end)
+        if dd_start(d, p, end) { break }
+        if !line_blank(d, p, n) {
+            p = n
+            continue
+        }
+        while p < end {
+            n = next_line(d, p, end)
+            if !line_blank(d, p, n) { break }
+            p = n
+        }
+        if p >= end || dd_start(d, p, end) { break }
+        if !blank(d[p]) { return p }
+        // An indented line goes on; it is not blank, so the next round takes it.
+    }
+    p
+}
+
+/// The end of the first line as str.splitlines() sees it, and where the next one starts.
+pub fn split_line(d: [u8], s: Sp) -> Got {
+    let p = s.a
+    while p < s.b {
+        let c = decode(d, p)
+        if (c.c >= 10 && c.c <= 13) || (c.c >= 28 && c.c <= 30) || c.c == 0x85 || c.c == 0x2028 || c.c == 0x2029 {
+            let n = p + c.n
+            if c.c == 13 && n < s.b && d[n] == '\n' { n += 1 }
+            return Got { s: Sp { a: s.a, b: p }, end: n }
+        }
+        p += c.n
+    }
+    Got { s, end: s.b }
+}
+
+fn def_list(mut e: Eng, mut st: St) -> u64 needs { Py } {
+    let n = st.toks.len()
+    if n == 0 { return 0 }
+    let t = st.toks[n - 1].to_u64()
+    let loose = false
+    let keep = n - 1
+    if (e.toks[t].ty == T_BLANK || (e.toks[t].ty == T_PY && e.toks[t].x == T_BLANK)) && n > 1 {
+        t = st.toks[n - 2].to_u64()
+        loose = true
+        keep = n - 2
+    }
+    if e.toks[t].ty != T_PARA { return 0 }
+    let kids: Vec<u32> = []
+    let h = e.toks[t].raw
+    while h.a < h.b {
+        let l = split_line(e.pool.view_of(), h)
+        kids.push(tok(mut e, Tok { ty: T_DT, raw: l.s, fl: F_TEXT }))
+        h.a = l.end
+    }
+    let end = st.src.b
+    let p = st.cur
+    while p < end && e.err == 0 {
+        if !dd_start(e.pool.view_of(), p, end) { break }
+        let from = p
+        p = def_tail(e.pool.view_of(), next_line(e.pool.view_of(), p, end), end)
+        let d = e.pool.view_of()
+        let c = from
+        while d[c] != ':' { c += 1 }
+        let raw = std.bytes.Bytes.with_capacity(p - from + 2)
+        raw.push_str("  ")
+        raw.push_bytes(d[c + 2..p])
+        let o = std.bytes.Bytes.with_capacity(raw.len())
+        trim_lines(mut o, raw.view_of(), 4, false)
+        kids.push(definition(mut e, o, loose))
+        // \n[ \t]*\n$
+        let v = raw.view_of()
+        let i = v.len()
+        loose = false
+        if v[i - 1] == '\n' {
+            i -= 1
+            while i > 0 && blank(v[i - 1]) { i -= 1 }
+            loose = i > 0 && v[i - 1] == '\n'
+        }
+    }
+    st.toks.truncate(keep)
+    stale(mut st, if keep > 0 { keep - 1 } else { 0 })
+    let l = last(st)
+    if l != 0 && e.toks[l.to_u64()].ty == T_DL { adopt(mut e, l, kids[..]) } else {
+        let id = tok(mut e, Tok { ty: T_DL })
+        adopt(mut e, id, kids[..])
+        st.toks.push(id)
+    }
+    p
+}
+
+/// A definition is a document of its own: it sees no outer links and gives none away.
+fn definition(mut e: Eng, o: std.bytes.Bytes, loose: bool) -> u32 needs { Py } {
+    let (n, nl) = strip_end(o.view_of())
+    let s = put(mut e, o.view_range(0, n))
+    if nl {
+        e.pool.push_byte('\n')
+        s.b += 1
+    }
+    let env = e.env
+    e.envs.push(Env.new())
+    e.env = e.envs.len() - 1
+    let c = St.new(s, 0)
+    if e.cfg.py {
+        new_state(mut e, mut c, 0, [])
+        e.envs[e.env].py = c.sid
+    }
+    parse_block(mut e, mut c, 2)
+    e.env = env
+    let _ = e.envs.pop() catch { NotFound => Env.new() }
+    if !loose && c.toks.len() == 1 && e.toks[c.toks[0].to_u64()].ty == T_PARA { e.toks[c.toks[0].to_u64()].ty = T_BLOCK_TEXT }
+    let id = tok(mut e, Tok { ty: T_DD })
+    adopt(mut e, id, c.toks[..])
+    id
+}
+
+// ---- footnotes at the end ----
+
+pub fn footnote_item(mut e: Eng, i: u64) -> u32 needs { Py } {
+    let v = e.env
+    let f = e.envs[v].notes[i]
+    let text = e.envs[v].foots.vals[f].url
+    let key = e.envs[v].foots.keys[f]
+    let d = e.pool.view_of()
+    let l = split_line(d, text)
+    let spaces = NONE
+    while l.end < text.b {
+        l = split_line(d, Sp { a: l.end, b: text.b })
+        if l.s.len() > 0 {
+            spaces = count_chars(d, l.s.a, lstrip(d, l.s).a)
+            break
+        }
+    }
+    let id = tok(mut e, Tok { ty: T_FN, raw: key, n: i + 1 })
+    if spaces == NONE {
+        let s = strip(e.pool.view_of(), text)
+        let p = tok(mut e, Tok { ty: T_PARA, raw: s, fl: F_TEXT })
+        adopt(mut e, id, [p])
+        return id
+    }
+    let o = std.bytes.Bytes.with_capacity(text.len())
+    trim_lines(mut o, d[text.a..text.b], spaces, true)
+    let r = strip(o.view_of(), Sp { a: 0, b: o.len() })
+    let s = put(mut e, o.view_range(r.a, r.b))
+    e.pool.push_byte('\n')
+    let c = St.new(Sp { a: s.a, b: s.b + 1 }, 1)
+    parse_block(mut e, mut c, 0)
+    adopt(mut e, id, c.toks[..])
+    id
+}
+
+/// - [ ] and - [x] items
+pub fn task_items(mut e: Eng) {
+    for i in 1..e.toks.len() {
+        if e.toks[i].ty == T_ITEM && e.toks[i].first != 0 {
+            let c = e.toks[i].first.to_u64()
+            if e.toks[c].ty != T_PARA && e.toks[c].ty != T_BLOCK_TEXT { continue }
+            let s = e.toks[c].raw
+            let d = e.pool.view_of()
+            if s.len() < 4 || d[s.a] != '[' || d[s.a + 2] != ']' { continue }
+            let x = d[s.a + 1]
+            if x != ' ' && x != 'x' && x != 'X' { continue }
+            let r = lstrip(d, Sp { a: s.a + 3, b: s.b })
+            if r.a == s.a + 3 { continue }
+            e.toks[c].raw = r
+            e.toks[i].ty = T_TASK
+            if x != ' ' { e.toks[i].fl = e.toks[i].fl | F_CHECKED }
+        }
+    }
+}

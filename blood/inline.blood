@@ -1,0 +1,996 @@
+/// The inline parser: one text to a list of tokens.
+namespace mistune
+
+pub const I_ESCAPE: u8 = 1
+pub const I_CODE: u8 = 2
+pub const I_EMPH: u8 = 3
+pub const I_LINK: u8 = 4
+pub const I_CLOSE: u8 = 5
+pub const I_AUTO: u8 = 6
+pub const I_EMAIL: u8 = 7
+pub const I_HTML: u8 = 8
+pub const I_BREAK: u8 = 9
+pub const I_SOFT: u8 = 10
+pub const I_URL: u8 = 11
+pub const I_DEL: u8 = 12
+pub const I_MARK: u8 = 13
+pub const I_INS: u8 = 14
+pub const I_SUP: u8 = 15
+pub const I_SUB: u8 = 16
+pub const I_FOOT: u8 = 17
+pub const I_MATH: u8 = 18
+pub const I_RUBY: u8 = 19
+pub const I_SPOIL: u8 = 20
+/// Inline math between double marks; only ever a result.
+pub const I_DISPLAY: u8 = 21
+
+@derive(Copy)
+pub struct Bracket { pub start: u64, pub at: u64, pub image: bool, pub active: bool, pub nested: bool, pub deep: u64 }
+
+/// The places where one kind of delimiter can close, found once.
+pub struct Ends { pub kind: u64, pub at: Vec<u64> }
+
+pub struct Inl {
+    pub src: Sp
+    pub pos: u64
+    pub toks: Vec<u32>
+    pub depth: u64
+    pub in_image: bool
+    pub in_link: bool
+    pub br: Vec<Bracket>
+    /// Backtick runs as (length, start), sorted; made when first needed.
+    pub runs: Vec<(u64, u64)>
+    pub scanned: bool
+    pub ends: Vec<Ends>
+    pub sid: u64
+    pub synced: u64
+    pub next: Vec<u64>
+}
+
+pub fn Inl.new(src: Sp, depth: u64) -> Inl {
+    Inl { src, pos: src.a, toks: [], depth, in_image: false, in_link: false, br: [], runs: [], scanned: false, ends: [], sid: 0, synced: 0, next: [] }
+}
+
+pub fn emit(mut e: Eng, mut s: Inl, id: u32) {
+    s.toks.push(id)
+    let n = s.br.len()
+    if n > 0 {
+        let t = e.toks[id.to_u64()]
+        if (t.fl & F_KIDS) != 0 && ((t.fl & F_AUTO) == 0 || s.br[n - 1].image) {
+            let d = t.dep.to_u64()
+            if d > s.br[n - 1].deep { s.br[n - 1].deep = d }
+        }
+    }
+}
+
+pub fn emit_text(mut e: Eng, mut s: Inl, raw: Sp, emph: bool) needs { Py } {
+    if e.cfg.ptext {
+        text_py(mut e, mut s, raw, emph)
+        return
+    }
+    if e.cfg.abbr && s.depth < e.cfg.max_inline && e.envs[e.env].abbrs.keys.len() > 0 {
+        abbr_text(mut e, mut s, raw, emph)
+        return
+    }
+    let id = tok(mut e, Tok { ty: T_TEXT, raw, fl: if emph { 0 } else { F_NOEMPH } })
+    s.toks.push(id)
+}
+
+/// Whether the pool's byte at `p` is in the source and is `c`.
+@inline
+fn at(e: Eng, s: Inl, p: u64, c: u8) -> bool { p < s.src.b && e.pool.byte(p) == c }
+
+/// A match of an inline rule; `rule` 0 is none.
+@derive(Copy)
+pub struct IM { pub rule: u8 = 0, pub b: u64 = 0, pub g: Sp = NIL }
+pub const INO: IM = IM { rule: 0, b: 0, g: NIL }
+
+fn run_of(d: [u8], p: u64, end: u64, c: u8) -> u64 {
+    let i = p
+    while i < end && d[i] == c { i += 1 }
+    i
+}
+
+/// Tries one rule at `p`.
+pub fn imatch(d: [u8], rule: u8, p: u64, end: u64, hard: bool) -> IM {
+    let c = d[p]
+    match rule {
+        I_ESCAPE => {
+            let i = p
+            while i + 1 < end && d[i] == '\\' && is_punct(d[i + 1]) { i += 2 }
+            if i > p { IM { rule, b: i } } else { INO }
+        }
+        I_CODE => if c == '`' { IM { rule, b: run_of(d, p, end, '`') } } else { INO }
+        I_EMPH => {
+            let i = p
+            while i < end && (d[i] == '*' || d[i] == '_') { i += 1 }
+            if i > p { IM { rule, b: i } } else { INO }
+        }
+        I_LINK => {
+            if c == '[' { IM { rule, b: p + 1 } } else if c == '!' && p + 1 < end && d[p + 1] == '[' { IM { rule, b: p + 2 } } else { INO }
+        }
+        I_CLOSE => if c == ']' { IM { rule, b: run_of(d, p, end, ']') } } else { INO }
+        I_AUTO => {
+            if c != '<' || p + 1 >= end || !ascii_alpha(d[p + 1]) { return INO }
+            let i = p + 2
+            while i < end && i - p <= 32 && (ascii_alnum(d[i]) || d[i] == '+' || d[i] == '.' || d[i] == '-') { i += 1 }
+            if i - p < 3 || i >= end || d[i] != ':' { return INO }
+            i += 1
+            while i < end && d[i] > 32 && d[i] != '<' && d[i] != '>' { i += 1 }
+            if i < end && d[i] == '>' { IM { rule, b: i + 1 } } else { INO }
+        }
+        I_EMAIL => {
+            if c != '<' { return INO }
+            let i = p + 1
+            while i < end && email_char(d[i]) { i += 1 }
+            if i == p + 1 || i >= end || d[i] != '@' { return INO }
+            i += 1
+            loop {
+                let s = i
+                while i < end && (ascii_alnum(d[i]) || d[i] == '-') { i += 1 }
+                if i == s || i - s > 63 || d[s] == '-' || d[i - 1] == '-' || i >= end { return INO }
+                if d[i] == '>' { return IM { rule, b: i + 1 } }
+                if d[i] != '.' { return INO }
+                i += 1
+            }
+            INO
+        }
+        I_HTML => {
+            if c != '<' || p + 1 >= end { return INO }
+            let n = d[p + 1]
+            if n == '!' || n == '?' || ascii_alpha(n) { IM { rule, b: p + 2 } } else if n == '/' && p + 2 < end && ascii_alpha(d[p + 2]) { IM { rule, b: p + 3 } } else { INO }
+        }
+        I_BREAK => {
+            if hard { return soft(d, rule, p, end) }
+            let i = p
+            if c == '\\' { i += 1 } else {
+                i = run_of(d, p, end, ' ')
+                if i - p < 2 { return INO }
+            }
+            if i < end && d[i] == '\n' { IM { rule, b: skip_space(d, i + 1, end) } } else { INO }
+        }
+        I_SOFT => soft(d, rule, p, end)
+        I_URL => {
+            if c != 'h' { return INO }
+            let i = if starts(d, p, end, "http://") { p + 7 } else if starts(d, p, end, "https://") { p + 8 } else { return INO }
+            // [^\s<]+[^<.,:;"')\]\s]: the last character that may end it, after at least one other
+            let best = NONE
+            let some = false
+            while i < end {
+                let h = decode(d, i)
+                if is_space(h.c) || h.c == '<' { break }
+                i += h.n
+                let x = h.c
+                if some && !(x == '.' || x == ',' || x == ':' || x == ';' || x == '"' || x == '\'' || x == ')' || x == ']') { best = i }
+                some = true
+            }
+                    if best == NONE { INO } else { IM { rule, b: best } }
+        }
+        I_DEL => pair(d, rule, p, end, '~')
+        I_MARK => pair(d, rule, p, end, '=')
+        I_INS => pair(d, rule, p, end, '^')
+        I_SUP => script(d, rule, p, end, '^')
+        I_SUB => script(d, rule, p, end, '~')
+        I_FOOT => {
+            if c != '[' || p + 1 >= end || d[p + 1] != '^' { return INO }
+            let k = foot_label(d, p + 2, end)
+            if k == NONE { INO } else { IM { rule, b: k + 1, g: Sp { a: p + 2, b: k } } }
+        }
+        I_MATH => math(d, p, end)
+        I_RUBY => {
+            let k = ruby_end(d, p, end)
+            if k == NONE { INO } else { IM { rule, b: k } }
+        }
+        I_SPOIL => if c == '>' && p + 1 < end && d[p + 1] == '!' { IM { rule, b: p + 2 } } else { INO }
+        _ => INO
+    }
+}
+
+fn soft(d: [u8], rule: u8, p: u64, end: u64) -> IM {
+    let i = run_of(d, p, end, ' ')
+    if i < end && d[i] == '\n' { IM { rule, b: skip_space(d, i + 1, end) } } else { INO }
+}
+
+fn email_char(b: u8) -> bool {
+    ascii_alnum(b) || b == '.' || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+' || b == '/' || b == '=' || b == '?' || b == '^' || b == '_' || b == '`' || b == '{' || b == '|' || b == '}' || b == '~' || b == '-'
+}
+
+fn pair(d: [u8], rule: u8, p: u64, end: u64, c: u8) -> IM {
+    if d[p] != c || p + 2 >= end || d[p + 1] != c || d[p + 2] == c { return INO }
+    if is_space(decode(d, p + 2).c) { INO } else { IM { rule, b: p + 2 } }
+}
+
+/// \^(?:(?<!\\)(?:\\\\)*\\\^|\S|\\ )+?\^ : characters that are not white space, or "\ ", up to the marker.
+fn script(d: [u8], rule: u8, p: u64, end: u64, c: u8) -> IM {
+    if d[p] != c { return INO }
+    let i = p + 1
+    // Where the match ends if nothing better comes: at the last escaped marker.
+    let spare = IM { rule: 0, b: 0, g: NIL }
+    while i < end {
+        if i > p + 1 && d[i] == c { return IM { rule, b: i + 1 } }
+        if d[i] == '\\' && d[i - 1] != '\\' {
+            let k = run_of(d, i, end, '\\')
+            if (k - i) % 2 == 1 && k < end && d[k] == c {
+                spare = IM { rule, b: k + 1 }
+                i = k + 1
+                continue
+            }
+        }
+        if d[i] == '\\' && i + 1 < end && d[i + 1] == ' ' { i += 2 } else {
+            let h = decode(d, i)
+            if is_space(h.c) { break }
+            i += h.n
+        }
+    }
+    spare
+}
+
+/// The three forms of inline math; `rule` is I_MATH and `g` the text, or I_DISPLAY for display math.
+fn math(d: [u8], p: u64, end: u64) -> IM {
+    if d[p] != '$' || p + 1 >= end { return INO }
+    if d[p + 1] == '$' {
+        let i = p + 2
+        while i < end {
+            if d[i] == '$' {
+                if i + 1 < end && d[i + 1] == '$' { return IM { rule: I_DISPLAY, b: i + 2, g: Sp { a: p + 2, b: i } } }
+                return INO
+            }
+            if d[i] == '\\' {
+                if i + 1 >= end || d[i + 1] == '\n' { return INO }
+                i += 2
+            } else { i += 1 }
+        }
+        return INO
+    }
+    if d[p + 1] == '`' {
+        // The marker may give back backticks to its text.
+        let n = run_of(d, p + 1, end, '`') - p - 1
+        while n > 0 {
+            let i = p + 1 + n
+            let k: u64 = 0
+            while i < end {
+                if d[i] == '`' { k += 1 } else {
+                    if d[i] == '$' && k >= n { return IM { rule: I_MATH, b: i + 1, g: Sp { a: p + 1 + n, b: i - n } } }
+                    k = 0
+                }
+                i += 1
+            }
+            n -= 1
+        }
+    }
+    if is_space(decode(d, p + 1).c) { return INO }
+    let i = p + 1
+    while i < end {
+        if d[i] == '$' {
+            if i == p + 1 || (i + 1 < end && decimal(decode(d, i + 1).c) < 10) { return INO }
+            return IM { rule: I_MATH, b: i + 1, g: Sp { a: p + 1, b: i } }
+        }
+        if d[i] == '\n' { return INO }
+        if d[i] == '\\' {
+            if i + 1 >= end || d[i + 1] == '\n' { return INO }
+            i += 2
+        } else { i += 1 }
+    }
+    INO
+}
+
+fn is_word(c: u32) -> bool { c == '_' || is_alnum(c) }
+/// \[(?:\w+\([\w ]+\))+\]
+fn ruby_end(d: [u8], p: u64, end: u64) -> u64 {
+    if d[p] != '[' { return NONE }
+    let i = p + 1
+    loop {
+        let s = i
+        while i < end {
+            let c = decode(d, i)
+            if !is_word(c.c) { break }
+            i += c.n
+        }
+        if i == s || i >= end || d[i] != '(' { return NONE }
+        i += 1
+        s = i
+        while i < end {
+            let c = decode(d, i)
+            if !is_word(c.c) && c.c != ' ' { break }
+            i += c.n
+        }
+        if i == s || i >= end || d[i] != ')' { return NONE }
+        i += 1
+        if i < end && d[i] == ']' { return i + 1 }
+    }
+    NONE
+}
+
+/// The first rule that matches at `p`.
+fn imatch_any(mut e: Eng, mut s: Inl, p: u64) -> IM needs { Py } {
+    let n = e.cfg.irules.len()
+    for i in 0..n {
+        let r = e.cfg.irules[i]
+        if r >= 32 {
+            if next_py(mut e, s.sid, s.src, mut s.next, r, p) == p { return IM { rule: r, b: p } }
+        } else {
+            let m = imatch(e.pool.view_of(), r, p, s.src.b, e.cfg.hard)
+            if m.rule != 0 { return m }
+        }
+    }
+    INO
+}
+
+/// For rules that do not say where they can start: every place is tried.
+fn slow_scan(mut e: Eng, mut s: Inl) needs { Py } {
+    let end = s.src.b
+    let p = s.pos
+    while p < end && e.err == 0 {
+        // Where the next rule of Python's or a trigger of ours is.
+        let q = p
+        while q < end && e.cfg.trig[e.pool.byte(q).to_u64()] == 0 { q += 1 }
+        for i in 0..e.cfg.irules.len() {
+            let r = e.cfg.irules[i]
+            if r >= 32 {
+                let x = next_py(mut e, s.sid, s.src, mut s.next, r, p)
+                if x < q { q = x }
+            }
+        }
+        if q >= end { break }
+        let m = imatch_any(mut e, mut s, q)
+        if m.rule == 0 {
+            p = q + 1
+            continue
+        }
+        if q > s.pos {
+            emit_text(mut e, mut s, Sp { a: s.pos, b: q }, true)
+            s.pos = q
+        }
+        let n = irun(mut e, mut s, m)
+        if n == 0 {
+            n = q + decode(e.pool.view_of(), q).n
+            emit_text(mut e, mut s, Sp { a: q, b: n }, true)
+        }
+        s.pos = n
+        p = n
+    }
+    if s.pos < end && e.err == 0 {
+        emit_text(mut e, mut s, Sp { a: s.pos, b: end }, true)
+        s.pos = end
+    }
+}
+
+/// Whether a rule of Python's can start with this character.
+fn in_wide(e: Eng, c: u32) -> bool {
+    for w in e.cfg.wide { if w == c { return true } }
+    false
+}
+
+/// The next place at or after `p` where a rule may start, moved back over the spaces of a line break.
+pub fn next_trigger(e: Eng, p: u64, end: u64) -> u64 {
+    let d = e.pool.view_of()
+    let i = p
+    while i < end {
+        let t = e.cfg.trig[d[i].to_u64()]
+        if t == 1 || (t == 2 && in_wide(e, decode(d, i).c)) { break }
+        i += 1
+    }
+    if i < end && d[i] == '\n' {
+        let k = i
+        while k > p && d[k - 1] == ' ' { k -= 1 }
+        if k == i && k > p && d[k - 1] == '\\' { k -= 1 }
+        return k
+    }
+    i
+}
+
+pub fn parse_inline(mut e: Eng, mut s: Inl) needs { Py } {
+    if e.level >= MAX_INLINE_LEVEL {
+        if e.err == 0 { e.err = 4 }
+        return
+    }
+    e.level += 1
+    let end = s.src.b
+    if e.cfg.py { istate(mut e, mut s) }
+    if !e.cfg.fast { slow_scan(mut e, mut s) }
+    while s.pos < end && e.err == 0 {
+        let p = next_trigger(e, s.pos, end)
+        if p > s.pos {
+            let r = Sp { a: s.pos, b: p }
+            emit_text(mut e, mut s, r, true)
+            s.pos = p
+        }
+        if p >= end { break }
+        let m = imatch_any(mut e, mut s, p)
+        let n: u64 = 0
+        if m.rule != 0 { n = irun(mut e, mut s, m) }
+        if n == 0 {
+            n = p + decode(e.pool.view_of(), p).n
+            emit_text(mut e, mut s, Sp { a: p, b: n }, true)
+        }
+        s.pos = n
+    }
+    if s.src.a == s.src.b { emit_text(mut e, mut s, s.src, true) }
+    if e.err == 0 { finish_inline(mut e, mut s) }
+    e.level -= 1
+}
+const MAX_INLINE_LEVEL: u64 = 400
+
+/// Settles emphasis in the tokens of a state.
+pub fn finish_inline(mut e: Eng, mut s: Inl) {
+    let left = if e.cfg.max_inline > s.depth { e.cfg.max_inline - s.depth } else { 0 }
+    let out = finalize(mut e, s.toks[..], left)
+    s.toks = move out
+    s.synced = 0
+}
+
+fn child(mut e: Eng, s: Inl, src: Sp) -> Inl needs { Py } {
+    let c = Inl.new(src, s.depth + 1)
+    c.in_image = s.in_image
+    c.in_link = s.in_link
+    parse_inline(mut e, mut c)
+    c
+}
+
+fn wrap(mut e: Eng, mut s: Inl, ty: u8, src: Sp) needs { Py } {
+    let c = child(mut e, s, src)
+    let id = tok(mut e, Tok { ty })
+    adopt(mut e, id, c.toks[..])
+    emit(mut e, mut s, id)
+}
+
+pub fn irun(mut e: Eng, mut s: Inl, m: IM) -> u64 needs { Py } {
+    if m.rule >= 32 || e.cfg.ihow[m.rule.to_u64()] { irun_py(mut e, mut s, m) } else { irun_own(mut e, mut s, m) }
+}
+
+pub fn irun_own(mut e: Eng, mut s: Inl, m: IM) -> u64 needs { Py } {
+    let p = s.pos
+    let end = s.src.b
+    let full = s.depth >= e.cfg.max_inline
+    let all = Sp { a: p, b: m.b }
+    match m.rule {
+        I_ESCAPE => {
+            let t = put_unescaped(mut e, all)
+            emit_text(mut e, mut s, t, false)
+            m.b
+        }
+        I_CODE => {
+            let n = m.b - p
+            let c = code_end(e.pool.view_of(), mut s, n, m.b)
+            if c == NONE {
+                let id = text_tok(mut e, all)
+                emit(mut e, mut s, id)
+                return m.b
+            }
+            let r = Sp { a: m.b, b: c }
+            if r.len() > 0 && std.bytes.find_byte(e.pool.view_of(), r.a, r.b, '\n') < r.b {
+                r = again(mut e, r)
+                for i in r.a..r.b { if e.pool.byte(i) == '\n' { e.pool.set(i, ' ') } }
+            }
+            let d = e.pool.view_of()
+            if r.len() > 1 && d[r.a] == ' ' && d[r.b - 1] == ' ' && run_of(d, r.a, r.b, ' ') < r.b { r = Sp { a: r.a + 1, b: r.b - 1 } }
+            let id = tok(mut e, Tok { ty: T_CODESPAN, raw: r })
+            emit(mut e, mut s, id)
+            c + n
+        }
+        I_EMPH => {
+            emit_text(mut e, mut s, all, true)
+            m.b
+        }
+        I_LINK => {
+            let n = s.br.len()
+            if n > 0 { s.br[n - 1].nested = true }
+            let b = Bracket { start: m.b, at: s.toks.len(), image: e.pool.byte(p) == '!', active: true, nested: false, deep: 0 }
+            let id = text_tok(mut e, all)
+            emit(mut e, mut s, id)
+            s.br.push(b)
+            m.b
+        }
+        I_CLOSE => close_run(mut e, mut s, m)
+        I_AUTO => autolink(mut e, mut s, m, false, full)
+        I_EMAIL => autolink(mut e, mut s, m, true, full)
+        I_HTML => inline_html(mut e, mut s)
+        I_BREAK => {
+            let id = tok(mut e, Tok { ty: T_LINEBREAK })
+            emit(mut e, mut s, id)
+            m.b
+        }
+        I_SOFT => {
+            let id = tok(mut e, Tok { ty: T_SOFTBREAK })
+            emit(mut e, mut s, id)
+            m.b
+        }
+        I_URL => {
+            let r = all
+            if s.br.len() > 0 { r.b = std.bytes.find_byte(e.pool.view_of(), p, m.b, ']') }
+            if s.in_link || full { emit_text(mut e, mut s, r, true) } else {
+                let url = put_url(mut e, r)
+                auto_tok(mut e, mut s, r, url, r)
+            }
+            r.b
+        }
+        I_DEL => to_end(mut e, mut s, m, T_DEL, 0, full)
+        I_MARK => to_end(mut e, mut s, m, T_MARK, 1, full)
+        I_INS => to_end(mut e, mut s, m, T_INS, 2, full)
+        I_SUP => script_tok(mut e, mut s, m, T_SUP, full)
+        I_SUB => script_tok(mut e, mut s, m, T_SUB, full)
+        I_FOOT => footnote(mut e, mut s, m)
+        I_MATH => {
+            let id = tok(mut e, Tok { ty: T_IMATH, raw: m.g })
+            emit(mut e, mut s, id)
+            m.b
+        }
+        I_DISPLAY => {
+            let id = tok(mut e, Tok { ty: T_BMATH, raw: m.g })
+            emit(mut e, mut s, id)
+            m.b
+        }
+        I_RUBY => ruby(mut e, mut s, m, full)
+        I_SPOIL => {
+            if full { return 0 }
+            let c = find_end(e.pool.view_of(), mut s, 3, m.b + 1, false)
+            if c == NONE || (c > m.b && std.bytes.find_byte(e.pool.view_of(), m.b, c, '\n') < c) { return 0 }
+            let r = strip(e.pool.view_of(), Sp { a: m.b, b: c })
+            if r.len() == 0 { return 0 }
+            wrap(mut e, mut s, T_ISPOIL, r)
+            c + 2
+        }
+        _ => 0
+    }
+}
+
+// ---- closing delimiters ----
+
+fn code_end(d: [u8], mut s: Inl, n: u64, from: u64) -> u64 {
+    if !s.scanned {
+        // The next run is usually the one.
+        let i = std.bytes.find_byte(d, from, s.src.b, '`')
+        if i == s.src.b { return NONE }
+        if run_of(d, i, s.src.b, '`') - i == n { return i }
+        s.scanned = true
+        i = s.src.a
+        while i < s.src.b {
+            i = std.bytes.find_byte(d, i, s.src.b, '`')
+            if i == s.src.b { break }
+            let k = run_of(d, i, s.src.b, '`')
+            s.runs.push((k - i, i))
+            i = k
+        }
+        s.runs.sort()
+    }
+    let lo: u64 = 0
+    let hi = s.runs.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let (k, p) = s.runs[m]
+        if k < n || (k == n && p < from) { lo = m + 1 } else { hi = m }
+    }
+    if lo < s.runs.len() {
+        let (k, p) = s.runs[lo]
+        if k == n { return p }
+    }
+    NONE
+}
+
+const MARKS: [str; 8] = ["~~", "==", "^^", "!<", "-->", "?>", "]]>", ">"]
+
+/// The first closing mark `kind` at `from` or later (after it, if `after`).
+fn find_end(d: [u8], mut s: Inl, kind: u64, from: u64, after: bool) -> u64 {
+    let x: u64 = 0
+    while x < s.ends.len() && s.ends[x].kind != kind { x += 1 }
+    if x == s.ends.len() {
+        let at: Vec<u64> = []
+        let w: [u8] = MARKS[kind]
+        let i = s.src.a
+        while i < s.src.b {
+            i = std.bytes.find(d, i, s.src.b, w)
+            if i >= s.src.b { break }
+            if !after || closes(d, s.src, i, w[0]) { at.push(i) }
+            i += 1
+        }
+        s.ends.push(Ends { kind, at: move at })
+    }
+    let lo: u64 = 0
+    let hi = s.ends[x].at.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let v = s.ends[x].at[m]
+        if v < from || (after && v == from) { lo = m + 1 } else { hi = m }
+    }
+    if lo < s.ends[x].at.len() { s.ends[x].at[lo] } else { NONE }
+}
+
+/// Whether a doubled mark at `p` can end what it marks.
+fn closes(d: [u8], src: Sp, p: u64, c: u8) -> bool {
+    let q = p + 2
+    if q < src.b && d[q] == c && !(q + 1 < src.b && d[q + 1] == c) { return false }
+    closes_after(d, src, p, c)
+}
+
+/// The part of it that looks at what comes before.
+pub fn closes_after(d: [u8], src: Sp, p: u64, c: u8) -> bool {
+    if p == src.a { return false }
+    if d[p - 1] != c { return !is_space(before(d, src.a, p).c) }
+    if p < src.a + 2 || d[p - 2] != '\\' { return false }
+    let k = p - 2
+    while k > src.a && d[k - 1] == '\\' { k -= 1 }
+    (p - 1 - k) % 2 == 1
+}
+
+fn to_end(mut e: Eng, mut s: Inl, m: IM, ty: u8, kind: u64, full: bool) -> u64 needs { Py } {
+    if full { return 0 }
+    let c = find_end(e.pool.view_of(), mut s, kind, m.b, true)
+    if c == NONE { return 0 }
+    wrap(mut e, mut s, ty, Sp { a: m.b, b: c })
+    c + 2
+}
+
+fn script_tok(mut e: Eng, mut s: Inl, m: IM, ty: u8, full: bool) -> u64 needs { Py } {
+    if full { return 0 }
+    let r = Sp { a: s.pos + 1, b: m.b - 1 }
+    if r.len() > 0 && std.bytes.find_byte(e.pool.view_of(), r.a, r.b, '\\') < r.b {
+        let o = std.bytes.Bytes.with_capacity(r.len())
+        let d = e.pool.view_of()
+        let i = r.a
+        while i < r.b {
+            if d[i] == '\\' && i + 1 < r.b && d[i + 1] == ' ' { i += 1 }
+            o.push_byte(d[i])
+            i += 1
+        }
+        r = put(mut e, o.view_of())
+    }
+    wrap(mut e, mut s, ty, r)
+    m.b
+}
+
+// ---- links ----
+
+/// A link around `text` that remembers its literal source.
+fn auto_tok(mut e: Eng, mut s: Inl, text: Sp, url: Sp, auto: Sp) {
+    e.links.push(Lk { url, auto })
+    let y = (e.links.len() - 1).to_u32()
+    let k = text_tok(mut e, text)
+    let id = tok(mut e, Tok { ty: T_LINK, fl: F_AUTO, y })
+    adopt(mut e, id, [k])
+    emit(mut e, mut s, id)
+}
+
+fn autolink(mut e: Eng, mut s: Inl, m: IM, mail: bool, full: bool) -> u64 needs { Py } {
+    let all = Sp { a: s.pos, b: m.b }
+    if s.in_link || full {
+        emit_text(mut e, mut s, all, true)
+        return m.b
+    }
+    let t = Sp { a: all.a + 1, b: all.b - 1 }
+    let from = t
+    if mail {
+        from = put(mut e, b"mailto:")
+        let x = again(mut e, t)
+        from.b = x.b
+    }
+    let url = put_url(mut e, from)
+    auto_tok(mut e, mut s, t, url, all)
+    m.b
+}
+
+fn inline_html(mut e: Eng, mut s: Inl) -> u64 {
+    let d = e.pool.view_of()
+    let p = s.pos
+    let end = s.src.b
+    let stop: u64 = 0
+    if starts(d, p, end, "<!-->") { stop = p + 5 } else if starts(d, p, end, "<!--->") { stop = p + 6 } else {
+        let kind = NONE
+        let from = p
+        if starts(d, p, end, "<!--") {
+            kind = 4
+            from = p + 4
+        } else if starts(d, p, end, "<?") {
+            kind = 5
+            from = p + 2
+        } else if starts(d, p, end, "<![CDATA[") {
+            kind = 6
+            from = p + 9
+        } else if starts(d, p, end, "<!") {
+            let i = p + 2
+            while i < end && d[i] >= 'A' && d[i] <= 'Z' { i += 1 }
+            if i == p + 2 || i >= end || !ascii_ws(d[i]) { return 0 }
+            kind = 7
+            from = i + 1
+        }
+        if kind != NONE {
+            let c = find_end(d, mut s, kind, from, false)
+            if c == NONE { return 0 }
+            stop = c + MARKS[kind].len()
+        } else if d[p + 1] == '/' {
+            let i = tag_name(d, p + 2, end)
+            if i == NONE { return 0 }
+            i = skip_space(d, i, end)
+            if i >= end || d[i] != '>' { return 0 }
+            stop = i + 1
+        } else {
+            let i = tag_name(d, p + 1, end)
+            if i == NONE { return 0 }
+            stop = tag_rest(d, i, end, false)
+            if stop == NONE { return 0 }
+        }
+    }
+    let r = Sp { a: p, b: stop }
+    if (d[p + 1] == 'a' || d[p + 1] == 'A') && (d[p + 2] == ' ' || d[p + 2] == '>') { s.in_link = true } else if stop - p > 3 && d[p + 1] == '/' && (d[p + 2] == 'a' || d[p + 2] == 'A') && (d[p + 3] == ' ' || d[p + 3] == '>') { s.in_link = false }
+    let id = tok(mut e, Tok { ty: T_INLINE_HTML, raw: r })
+    emit(mut e, mut s, id)
+    stop
+}
+
+fn close_run(mut e: Eng, mut s: Inl, m: IM) -> u64 needs { Py } {
+    let p = s.pos
+    if !refs_any(e) {
+        let lit = if at(e, s, m.b, '(') { m.b - 1 } else { m.b }
+        if lit > p {
+            // Retire openers that cannot become links; what they hold counts for the one below.
+            let n = lit - p
+            let deep: u64 = 0
+            while n > 0 && s.br.len() > 0 {
+                let b = s.br[s.br.len() - 1]
+                if b.deep > deep { deep = b.deep }
+                s.br.truncate(s.br.len() - 1)
+                n -= 1
+            }
+            let k = s.br.len()
+            if k > 0 && s.br[k - 1].deep < deep { s.br[k - 1].deep = deep }
+            emit_text(mut e, mut s, Sp { a: p, b: lit }, true)
+            p = lit
+        }
+    }
+    while p < m.b {
+        if s.br.len() == 0 {
+            emit_text(mut e, mut s, Sp { a: p, b: m.b }, true)
+            return m.b
+        }
+        p = close_one(mut e, mut s, p)
+    }
+    p
+}
+
+fn close_one(mut e: Eng, mut s: Inl, close: u64) -> u64 needs { Py } {
+    let n = s.br.len() - 1
+    let o = s.br[n]
+    s.br.truncate(n)
+    if n > 0 && s.br[n - 1].deep < o.deep { s.br[n - 1].deep = o.deep }
+    let me = Sp { a: close, b: close + 1 }
+    if !o.active || (s.in_link && !o.image) || s.depth + o.deep >= e.cfg.max_inline {
+        emit_text(mut e, mut s, me, true)
+        return close + 1
+    }
+    let end = close + 1
+    let t = Target { lk: Lk {}, end: NONE }
+    if at(e, s, end, '(') { t = link_target(mut e, end + 1, s.src.b, e.cfg.max_inline) }
+    if t.end == NONE {
+        t = reference(mut e, s, o, close)
+        if t.end == NONE {
+            emit_text(mut e, mut s, me, true)
+            return close + 1
+        }
+    }
+    let kids: Vec<u32> = []
+    for i in o.at + 1..s.toks.len() {
+        let id = s.toks[i]
+        if !o.image {
+            let k = e.toks[id.to_u64()]
+            if (k.fl & F_AUTO) != 0 {
+                let raw = e.links[k.y.to_u64()].auto
+                id = tok(mut e, Tok { ty: T_TEXT, raw, fl: F_NOEMPH })
+            }
+        }
+        kids.push(id)
+    }
+    let left = if e.cfg.max_inline > s.depth + 1 { e.cfg.max_inline - s.depth - 1 } else { 0 }
+    let done = finalize(mut e, kids[..], left)
+    e.links.push(t.lk)
+    let y = (e.links.len() - 1).to_u32()
+    let id = tok(mut e, Tok { ty: if o.image { T_IMAGE } else { T_LINK }, y, fl: if t.lk.label.has() { F_LABEL | F_TITLE } else { 0 } })
+    adopt(mut e, id, done[..])
+    s.toks.truncate(o.at)
+    if s.synced > o.at { s.synced = o.at }
+    emit(mut e, mut s, id)
+    if !o.image {
+        let i = s.br.len()
+        while i > 0 {
+            i -= 1
+            if !s.br[i].image {
+                if !s.br[i].active { break }
+                s.br[i].active = false
+            }
+        }
+    }
+    t.end
+}
+
+/// The link a label stands for; `end` is NONE without one.
+fn find_ref(mut e: Eng, label: Sp) -> Target needs { Py } {
+    let key = put_key(mut e, label)
+    ref_get(mut e, key)
+}
+
+fn reference(mut e: Eng, s: Inl, o: Bracket, close: u64) -> Target needs { Py } {
+    let no = Target { lk: Lk {}, end: NONE }
+    if !refs_any(e) { return no }
+    let end = close + 1
+    let label = NIL
+    let next = end
+    if at(e, s, end, '[') {
+        let g = link_label(e.pool.view_of(), end + 1, s.src.b)
+        if g.end != NONE {
+            next = g.end
+            if g.s.len() > 0 { label = g.s }
+        }
+    }
+    if !label.has() {
+        if o.nested || (close - o.start > 999 && count_chars(e.pool.view_of(), o.start, close) > 999) { return no }
+        label = Sp { a: o.start, b: close }
+    }
+    let r = find_ref(mut e, label)
+    if r.end == NONE { return no }
+    Target { lk: Lk { url: r.lk.url, title: r.lk.title, label, key: r.lk.key }, end: next }
+}
+
+// ---- plugins ----
+
+fn footnote(mut e: Eng, mut s: Inl, m: IM) -> u64 needs { Py } {
+    let key = put_key(mut e, m.g)
+    let n = foot_num(mut e, key)
+    let id = if n == 0 { text_tok(mut e, Sp { a: s.pos, b: m.b }) } else { tok(mut e, Tok { ty: T_FNREF, raw: key, n }) }
+    emit(mut e, mut s, id)
+    m.b
+}
+
+fn ruby_toks(mut e: Eng, a: u64, b: u64) -> Vec<u32> {
+    let v: Vec<u32> = []
+    let i = a + 1
+    while i + 1 < b {
+        let o = std.bytes.find_byte(e.pool.view_of(), i, b, '(')
+        let c = std.bytes.find_byte(e.pool.view_of(), o, b, ')')
+        e.links.push(Lk { title: Sp { a: o + 1, b: c } })
+        let y = (e.links.len() - 1).to_u32()
+        v.push(tok(mut e, Tok { ty: T_RUBY, raw: Sp { a: i, b: o }, y }))
+        i = c + 1
+    }
+    v
+}
+
+fn ruby(mut e: Eng, mut s: Inl, m: IM, full: bool) -> u64 needs { Py } {
+    let a = s.pos
+    let b = m.b
+    let end = s.src.b
+    let v = ruby_toks(mut e, a, b)
+    while b < end {
+        let n = ruby_end(e.pool.view_of(), b, end)
+        if n == NONE { break }
+        for t in v { emit(mut e, mut s, t) }
+        a = b
+        b = n
+        v = ruby_toks(mut e, a, b)
+    }
+    if b < end && !full {
+        if at(e, s, b, '(') {
+            let t = link_target(mut e, b + 1, end, 20)
+            if t.end != NONE {
+                ruby_link(mut e, mut s, v, t.lk, 0)
+                return t.end
+            }
+        } else if at(e, s, b, '[') {
+            let g = link_label(e.pool.view_of(), b + 1, end)
+            if g.end != NONE && g.s.len() > 0 {
+                let r = find_ref(mut e, g.s)
+                if r.end != NONE {
+                    ruby_link(mut e, mut s, v, Lk { url: r.lk.url, title: r.lk.title }, F_TITLE)
+                } else {
+                    for t in v { emit(mut e, mut s, t) }
+                    let id = text_tok(mut e, Sp { a: b, b: g.end })
+                    emit(mut e, mut s, id)
+                }
+                return g.end
+            }
+        }
+    }
+    for t in v { emit(mut e, mut s, t) }
+    b
+}
+fn ruby_link(mut e: Eng, mut s: Inl, v: Vec<u32>, l: Lk, fl: u32) {
+    e.links.push(l)
+    let y = (e.links.len() - 1).to_u32()
+    let id = tok(mut e, Tok { ty: T_LINK, y, fl })
+    adopt(mut e, id, v[..])
+    emit(mut e, mut s, id)
+}
+
+/// The abbreviations, longest first.
+fn abbr_order(mut e: Eng) {
+    let v = e.env
+    if e.envs[v].ordered { return }
+    e.envs[v].ordered = true
+    let o: Vec<(u64, u64)> = []
+    let n = e.envs[v].abbrs.keys.len()
+    let max: u64 = 0
+    for i in 0..n {
+        let k = e.envs[v].abbrs.keys[i]
+        let c = count_chars(e.pool.view_of(), k.a, k.b)
+        if c > max { max = c }
+        o.push((c, i))
+    }
+    // Longest first, and in order of definition within a length.
+    for i in 0..n {
+        let (c, k) = o[i]
+        o[i] = (max - c, k)
+    }
+    o.sort()
+    // Grouped by first byte, keeping that order: heads, then the lists.
+    let head = Vec.filled<u64>(257, 0)
+    for i in 0..n { head[e.pool.byte(e.envs[v].abbrs.keys[i].a).to_u64() + 1] += 1 }
+    for i in 0..256 { head[i + 1] += head[i] }
+    let all = Vec.filled<u64>(257 + n, 0)
+    for i in 0..257 { all[i] = head[i] }
+    for i in 0..n {
+        let (_, k) = o[i]
+        let b = e.pool.byte(e.envs[v].abbrs.keys[k].a).to_u64()
+        all[257 + head[b]] = k
+        head[b] += 1
+    }
+    e.envs[v].order = move all
+}
+
+fn abbr_at(e: Eng, p: u64, end: u64) -> u64 {
+    let d = e.pool.view_of()
+    let v = e.env
+    let b = d[p].to_u64()
+    for i in e.envs[v].order[b]..e.envs[v].order[b + 1] {
+        let k = e.envs[v].order[257 + i]
+        let s = e.envs[v].abbrs.keys[k]
+        if s.len() <= end - p && same(d, Sp { a: p, b: p + s.len() }, d[s.a..s.b]) { return k }
+    }
+    NONE
+}
+
+/// Text with abbreviations in it. The text token before it is taken back, as one may span both.
+fn abbr_text(mut e: Eng, mut s: Inl, raw: Sp, emph: bool) {
+    abbr_order(mut e)
+    let mode: u32 = if emph { 0 } else { F_NOEMPH }
+    let cut: u64 = 0
+    let first: u32 = mode
+    let r = raw
+    let n = s.toks.len()
+    if n > 0 {
+        let t = e.toks[s.toks[n - 1].to_u64()]
+        if t.ty == T_TEXT {
+            s.toks.truncate(n - 1)
+            if s.synced > n - 1 { s.synced = n - 1 }
+            first = t.fl & F_NOEMPH
+            cut = t.raw.len()
+            r = join(mut e, t.raw, raw)
+        }
+    }
+    let mid = r.a + cut
+    let p = r.a
+    let from = r.a
+    while p < r.b {
+        let k = abbr_at(e, p, r.b)
+        if k == NONE {
+            p += 1
+            continue
+        }
+        if p > from { abbr_plain(mut e, mut s, from, p, mid, first, mode) }
+        let key = e.envs[e.env].abbrs.keys[k]
+        let l = e.envs[e.env].abbrs.vals[k]
+        e.links.push(Lk { title: l.url })
+        let y = (e.links.len() - 1).to_u32()
+        let t = text_tok(mut e, key)
+        let id = tok(mut e, Tok { ty: T_ABBR, y })
+        adopt(mut e, id, [t])
+        emit(mut e, mut s, id)
+        p += key.len()
+        from = p
+    }
+    if from < r.b { abbr_plain(mut e, mut s, from, r.b, mid, first, mode) }
+}
+fn abbr_plain(mut e: Eng, mut s: Inl, a: u64, b: u64, mid: u64, first: u32, second: u32) {
+    if a < mid {
+        s.toks.push(tok(mut e, Tok { ty: T_TEXT, raw: Sp { a, b: if b < mid { b } else { mid } }, fl: first }))
+    }
+    if b > mid {
+        s.toks.push(tok(mut e, Tok { ty: T_TEXT, raw: Sp { a: if a > mid { a } else { mid }, b }, fl: second }))
+    }
+}

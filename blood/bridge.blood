@@ -1,0 +1,325 @@
+/// The meeting of the parsers with Python: rules, states and environments that live there.
+namespace mistune
+
+const OP_FLUSH: i64 = 1
+const OP_STATE: i64 = 2
+const OP_NEXT: i64 = 3
+const OP_AT: i64 = 4
+const OP_RUN: i64 = 5
+const OP_REF: i64 = 6
+const OP_REF_ADD: i64 = 7
+const OP_FOOT_ADD: i64 = 8
+const OP_ABBR_ADD: i64 = 9
+const OP_FOOT: i64 = 10
+const OP_INLINE: i64 = 11
+const OP_IRUN: i64 = 12
+const OP_TEXT: i64 = 13
+pub const OP_ENV: i64 = 14
+pub const OP_QUOTE: i64 = 15
+
+/// Calls the session with a piece of the pool. After a failure every call answers 0.
+pub fn ask(mut e: Eng, op: i64, mut a: [i64; 6], s: Sp) -> i64 needs { Py } {
+    if e.err != 0 { return 0 }
+    let r = Py.call(e.cfg.call, op, mut a, e.pool.view_range(s.a, s.b))
+    if r < 0 {
+        e.err = 1
+        return 0
+    }
+    r
+}
+pub fn ask_with(mut e: Eng, op: i64, mut a: [i64; 6], d: std.bytes.Bytes) -> i64 needs { Py } {
+    if e.err != 0 { return 0 }
+    let r = Py.call(e.cfg.call, op, mut a, d.view_of())
+    if r < 0 {
+        e.err = 1
+        return 0
+    }
+    r
+}
+/// The same with an object, whose address goes along in a[5]. It is given up afterwards.
+pub fn ask_obj(mut e: Eng, op: i64, a: [i64; 6], v: u64) needs { Py } {
+    if v != 0 {
+        let b = a
+        b[5] = v.to_i64()
+        let _ = ask(mut e, op, mut b, EMPTY)
+    }
+    drop_obj(e, v)
+}
+pub const EMPTY: Sp = Sp { a: 0, b: 0 }
+
+/// Appends the `n` bytes the last answer left waiting to the pool.
+pub fn fetch(mut e: Eng, n: u64) -> Sp needs { Py } {
+    let a = e.pool.len()
+    let v = Vec.filled<u8>(n, 0)
+    if n > 0 && e.err == 0 { let _ = Py.fill(e.cfg.fill, mut v[..], n) }
+    e.pool.push_bytes(v[..])
+    Sp { a, b: a + n }
+}
+
+// ---- the environment ----
+
+pub fn refs_any(e: Eng) -> bool { e.envs[e.env].linked || e.envs[e.env].refs.keys.len() > 0 }
+
+/// The link kept under a key; `end` is NONE without one.
+pub fn ref_get(mut e: Eng, key: Sp) -> Target needs { Py } {
+    let v = e.env
+    if e.envs[v].py == 0 {
+        let i = e.envs[v].refs.at(e.pool.view_of(), e.pool.view_range(key.a, key.b), e.cfg.seed)
+        if i == NONE { return Target { lk: Lk {}, end: NONE } }
+        let l = e.envs[v].refs.vals[i]
+        return Target { lk: Lk { url: l.url, title: l.title, key }, end: 0 }
+    }
+    let a: [i64; 6] = [e.envs[v].py.to_i64(), 0, 0, 0, 0, 0]
+    if ask(mut e, OP_REF, mut a, key) == 0 { return Target { lk: Lk {}, end: NONE } }
+    let u = a[0].to_u64()
+    let t = a[1].to_u64()
+    let s = fetch(mut e, u + (if t > 0 { t - 1 } else { 0 }))
+    Target { lk: Lk { url: Sp { a: s.a, b: s.a + u }, title: if t > 0 { Sp { a: s.a + u, b: s.b } } else { NIL }, key }, end: 0 }
+}
+
+pub fn ref_has(mut e: Eng, key: Sp) -> bool needs { Py } {
+    let v = e.env
+    if e.envs[v].py == 0 { return e.envs[v].refs.at(e.pool.view_of(), e.pool.view_range(key.a, key.b), e.cfg.seed) != NONE }
+    let a: [i64; 6] = [e.envs[v].py.to_i64(), 1, 0, 0, 0, 0]
+    ask(mut e, OP_REF, mut a, key) != 0
+}
+
+pub fn ref_add(mut e: Eng, key: Sp, l: Lk) needs { Py } {
+    let v = e.env
+    if e.envs[v].py == 0 {
+        e.envs[v].refs.add(e.pool.view_of(), key, l, e.cfg.seed)
+        return
+    }
+    let o = pair_obj(mut e, key, l.url)
+    add_text(mut e, o, l.label)
+    if l.title.has() { add_text(mut e, o, l.title) }
+    ask_obj(mut e, OP_REF_ADD, [e.envs[v].py.to_i64(), 0, 0, 0, 0, 0], o)
+}
+fn pair_obj(mut e: Eng, x: Sp, y: Sp) -> u64 needs { Py } {
+    let l = new_list(e)
+    add_text(mut e, l, x)
+    add_text(mut e, l, y)
+    l
+}
+
+pub fn foot_add(mut e: Eng, key: Sp, text: Sp) needs { Py } {
+    let v = e.env
+    if e.envs[v].py == 0 {
+        if e.envs[v].foots.at(e.pool.view_of(), e.pool.view_range(key.a, key.b), e.cfg.seed) == NONE {
+            e.envs[v].foots.add(e.pool.view_of(), key, Lk { url: text }, e.cfg.seed)
+            e.envs[v].fnum.push(0)
+        }
+        return
+    }
+    let o = pair_obj(mut e, key, text)
+    ask_obj(mut e, OP_FOOT_ADD, [e.envs[v].py.to_i64(), 0, 0, 0, 0, 0], o)
+}
+
+pub fn abbr_add(mut e: Eng, key: Sp, text: Sp) needs { Py } {
+    let v = e.env
+    if e.envs[v].py == 0 {
+        let at = e.envs[v].abbrs.at(e.pool.view_of(), e.pool.view_range(key.a, key.b), e.cfg.seed)
+        if at == NONE { e.envs[v].abbrs.add(e.pool.view_of(), key, Lk { url: text }, e.cfg.seed) } else { e.envs[v].abbrs.vals[at] = Lk { url: text } }
+        return
+    }
+    let o = pair_obj(mut e, key, text)
+    ask_obj(mut e, OP_ABBR_ADD, [e.envs[v].py.to_i64(), 0, 0, 0, 0, 0], o)
+}
+
+/// The number of a footnote, given when it is first used; 0 if it is not defined.
+pub fn foot_num(mut e: Eng, key: Sp) -> u64 needs { Py } {
+    let v = e.env
+    if e.envs[v].py != 0 {
+        let a: [i64; 6] = [e.envs[v].py.to_i64(), 0, 0, 0, 0, 0]
+        return ask(mut e, OP_FOOT, mut a, key).to_u64()
+    }
+    let i = e.envs[v].foots.at(e.pool.view_of(), e.pool.view_range(key.a, key.b), e.cfg.seed)
+    if i == NONE { return 0 }
+    if e.envs[v].fnum[i] == 0 {
+        e.envs[v].notes.push(i)
+        e.envs[v].fnum[i] = e.envs[v].notes.len()
+    }
+    e.envs[v].fnum[i]
+}
+
+// ---- block rules ----
+
+/// Makes the Python state of a child; without a parent it gets an environment of its own.
+pub fn new_state(mut e: Eng, mut c: St, parent: u64, lazy: [u64]) needs { Py } {
+    let o = std.bytes.Bytes.with_capacity(c.src.len() + lazy.len() * 8)
+    for x in lazy { for i in 0..8 { o.push_byte(((x >> (i * 8)) & 255).to_u8()) } }
+    o.push_bytes(e.pool.view_range(c.src.a, c.src.b))
+    let a: [i64; 6] = [parent.to_i64(), lazy.len().to_i64(), 0, 0, 0, 0]
+    c.sid = ask_with(mut e, OP_STATE, mut a, o).to_u64()
+}
+
+/// Where rule `r` of Python's matches at `p` or later; past the source if nowhere.
+pub fn next_py(mut e: Eng, sid: u64, src: Sp, mut next: Vec<u64>, r: u8, p: u64) -> u64 needs { Py } {
+    let i = (r - 32).to_u64()
+    while next.len() <= i { next.push(0) }
+    if next[i] == 0 || next[i] < p {
+        let a: [i64; 6] = [sid.to_i64(), i.to_i64(), (p - src.a).to_i64(), 0, 0, 0]
+        let x = ask(mut e, OP_NEXT, mut a, EMPTY).to_u64()
+        next[i] = if x == 0 { src.b + 1 } else { src.a + x - 1 }
+    }
+    next[i]
+}
+
+pub fn match_py(mut e: Eng, mut st: St, k: u64, p: u64, inside: bool) -> M needs { Py } {
+    let n = e.cfg.sets[k].len()
+    for i in 0..n {
+        let r = e.cfg.sets[k][i]
+        if r >= 32 {
+            if next_py(mut e, st.sid, st.src, mut st.next, r, p) == p { return M { rule: r, a: p, b: p } }
+        } else if !inside {
+            let m = bmatch(e.pool.view_of(), r, p, st.src.b, 3)
+            if m.rule != 0 { return m }
+        }
+    }
+    NO
+}
+
+/// The first match of a Python rule after `p` and before `to`.
+pub fn match_inside(mut e: Eng, mut st: St, k: u64, p: u64, to: u64) -> M needs { Py } {
+    let m = NO
+    let best = to
+    let n = e.cfg.sets[k].len()
+    for i in 0..n {
+        let r = e.cfg.sets[k][i]
+        if r >= 32 {
+            let x = next_py(mut e, st.sid, st.src, mut st.next, r, p + 1)
+            if x < best {
+                best = x
+                m = M { rule: r, a: x, b: x }
+            }
+        }
+    }
+    m
+}
+
+pub fn match_at(mut e: Eng, st: St, r: u8, p: u64, ind: u64) -> M needs { Py } {
+    let a: [i64; 6] = [st.sid.to_i64(), (r - 32).to_i64(), (p - st.src.a).to_i64(), ind.to_i64(), 0, 0]
+    if ask(mut e, OP_AT, mut a, EMPTY) != 0 { M { rule: r, a: p, b: p } } else { NO }
+}
+
+pub fn flush(mut e: Eng, mut st: St) needs { Py } {
+    if st.synced >= st.toks.len() && st.synced > 0 { return }
+    let l = new_list(e)
+    for i in st.synced..st.toks.len() { add_tok(mut e, l, st.toks[i], false) }
+    ask_obj(mut e, OP_FLUSH, [st.sid.to_i64(), st.synced.to_i64(), 0, 0, 0, 0], l)
+    st.synced = st.toks.len()
+}
+
+/// Lets Python run a rule. It answers with the next position, how many tokens stayed as they were, and the rest.
+pub fn run_py(mut e: Eng, mut st: St, m: M) -> u64 needs { Py } {
+    flush(mut e, mut st)
+    let a: [i64; 6] = [st.sid.to_i64(), m.rule.to_i64(), (m.a - st.src.a).to_i64(), (st.cur - st.src.a).to_i64(), 0, 0]
+    let r = ask(mut e, OP_RUN, mut a, EMPTY).to_u64()
+    if e.err != 0 { return 0 }
+    st.toks.truncate(a[0].to_u64())
+    st.cur = clamp(st.src, a[2].to_u64())
+    let w = fetch(mut e, a[1].to_u64())
+    for t in take(mut e, w) { st.toks.push(t) }
+    st.synced = st.toks.len()
+    if r == 0 { 0 } else { clamp(st.src, r - 1) }
+}
+fn clamp(s: Sp, p: u64) -> u64 { if p > s.len() { s.b } else { s.a + p } }
+
+fn num(e: Eng, p: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..n { v = v | (e.pool.byte(p + i).to_u64() << (i * 8)) }
+    v
+}
+
+/// Reads tokens written by Python: kind, flags, depth (2), number (4), length (4), text.
+pub fn take(mut e: Eng, w: Sp) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let p = w.a
+    while p + 12 <= w.b {
+        let kind = e.pool.byte(p)
+        let fl = e.pool.byte(p + 1)
+        let dep = num(e, p + 2, 2).to_u16()
+        let n = num(e, p + 4, 4)
+        let raw = Sp { a: p + 12, b: p + 12 + num(e, p + 8, 4) }
+        p = raw.b
+        let t = Tok { ty: kind, raw }
+        if kind == T_TEXT { if fl != 0 { t.fl = F_NOEMPH } } else if kind == T_PARA { t.fl = F_TEXT } else if kind == T_PY {
+            t.n = n
+            t.dep = dep
+            if (fl & 1) != 0 { t.fl = F_KIDS }
+            if (fl & 2) != 0 {
+                t.fl = t.fl | F_AUTO
+                e.links.push(Lk { auto: raw })
+                t.y = (e.links.len() - 1).to_u32()
+            }
+            if (fl & 4) != 0 { t.x = T_BLANK }
+        }
+        out.push(tok(mut e, t))
+    }
+    out
+}
+
+// ---- inline rules ----
+
+/// Makes sure the state exists in Python.
+pub fn istate(mut e: Eng, mut s: Inl) needs { Py } {
+    if s.sid == 0 {
+        let a: [i64; 6] = [s.depth.to_i64(), if s.in_image { 1 } else { 0 }, if s.in_link { 1 } else { 0 }, 0, 0, 0]
+        s.sid = ask(mut e, OP_INLINE, mut a, s.src).to_u64()
+    }
+}
+
+pub fn iflush(mut e: Eng, mut s: Inl, done: bool) needs { Py } {
+    istate(mut e, mut s)
+    if s.synced > s.toks.len() { s.synced = s.toks.len() }
+    let l = new_list(e)
+    for i in s.synced..s.toks.len() { add_tok(mut e, l, s.toks[i], false) }
+    ask_obj(mut e, OP_FLUSH, [s.sid.to_i64(), s.synced.to_i64(), 1, if done { 1 } else { 0 }, 0, 0], l)
+    s.synced = s.toks.len()
+}
+
+/// Takes back what Python did to an inline state.
+fn itake(mut e: Eng, mut s: Inl, a: [i64; 6]) needs { Py } {
+    if e.err != 0 { return }
+    s.toks.truncate(a[0].to_u64())
+    let w = fetch(mut e, a[1].to_u64())
+    // First the open brackets, then the tokens that are new.
+    s.br.truncate(0)
+    let n = a[4].to_u64()
+    for i in 0..n {
+        let p = w.a + i * 48
+        s.br.push(Bracket { start: clamp(s.src, num(e, p, 8)), at: num(e, p + 8, 8), image: num(e, p + 16, 8) != 0, active: num(e, p + 24, 8) != 0, nested: num(e, p + 32, 8) != 0, deep: num(e, p + 40, 8) })
+    }
+    w.a += n * 48
+    for t in take(mut e, w) { s.toks.push(t) }
+    s.synced = s.toks.len()
+    s.in_link = a[2] != 0
+    s.in_image = a[3] != 0
+}
+
+fn brackets(s: Inl) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.new()
+    for b in s.br {
+        for x in [b.start - s.src.a, b.at, if b.image { 1 } else { 0 }, if b.active { 1 } else { 0 }, if b.nested { 1 } else { 0 }, b.deep] {
+            for i in 0..8 { o.push_byte(((x >> (i * 8)) & 255).to_u8()) }
+        }
+    }
+    o
+}
+
+pub fn irun_py(mut e: Eng, mut s: Inl, m: IM) -> u64 needs { Py } {
+    iflush(mut e, mut s, false)
+    let a: [i64; 6] = [s.sid.to_i64(), m.rule.to_i64(), (s.pos - s.src.a).to_i64(), if s.in_link { 1 } else { 0 }, if s.in_image { 1 } else { 0 }, 0]
+    let r = ask_with(mut e, OP_IRUN, mut a, brackets(s)).to_u64()
+    itake(mut e, mut s, a)
+    if e.err != 0 || r == 0 { 0 } else { clamp(s.src, r - 1) }
+}
+
+pub fn text_py(mut e: Eng, mut s: Inl, raw: Sp, emph: bool) needs { Py } {
+    iflush(mut e, mut s, false)
+    let o = brackets(s)
+    let a: [i64; 6] = [s.sid.to_i64(), if emph { 1 } else { 0 }, o.len().to_i64(), if s.in_link { 1 } else { 0 }, if s.in_image { 1 } else { 0 }, 0]
+    o.push_bytes(e.pool.view_range(raw.a, raw.b))
+    let _ = ask_with(mut e, OP_TEXT, mut a, o)
+    itake(mut e, mut s, a)
+}

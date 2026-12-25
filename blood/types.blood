@@ -1,0 +1,280 @@
+/// The token arena, the link and footnote tables and the engine that owns them.
+namespace mistune
+
+pub const T_TEXT: u8 = 1
+pub const T_EM: u8 = 2
+pub const T_STRONG: u8 = 3
+pub const T_LINK: u8 = 4
+pub const T_IMAGE: u8 = 5
+pub const T_CODESPAN: u8 = 6
+pub const T_LINEBREAK: u8 = 7
+pub const T_SOFTBREAK: u8 = 8
+pub const T_INLINE_HTML: u8 = 9
+pub const T_PARA: u8 = 10
+pub const T_HEADING: u8 = 11
+pub const T_BLANK: u8 = 12
+pub const T_HR: u8 = 13
+pub const T_BLOCK_TEXT: u8 = 14
+pub const T_CODE: u8 = 15
+pub const T_QUOTE: u8 = 16
+pub const T_HTML: u8 = 17
+pub const T_LIST: u8 = 18
+pub const T_ITEM: u8 = 19
+pub const T_TASK: u8 = 20
+pub const T_TABLE: u8 = 21
+pub const T_THEAD: u8 = 22
+pub const T_TBODY: u8 = 23
+pub const T_TROW: u8 = 24
+pub const T_CELL: u8 = 25
+pub const T_DL: u8 = 26
+pub const T_DT: u8 = 27
+pub const T_DD: u8 = 28
+pub const T_FNREF: u8 = 29
+pub const T_FNS: u8 = 30
+pub const T_FN: u8 = 31
+pub const T_BMATH: u8 = 32
+pub const T_IMATH: u8 = 33
+pub const T_RUBY: u8 = 34
+pub const T_ABBR: u8 = 35
+pub const T_DEL: u8 = 36
+pub const T_MARK: u8 = 37
+pub const T_INS: u8 = 38
+pub const T_SUP: u8 = 39
+pub const T_SUB: u8 = 40
+pub const T_BSPOIL: u8 = 41
+pub const T_ISPOIL: u8 = 42
+/// A token that lives in Python; `n` is its number there.
+pub const T_PY: u8 = 43
+
+pub const F_NOEMPH: u32 = 1
+pub const F_AUTO: u32 = 2
+/// `raw` is source for the inline parser.
+pub const F_TEXT: u32 = 4
+pub const F_KIDS: u32 = 8
+/// The children are the tokens of Python state `n`.
+pub const F_SID: u32 = 16
+pub const F_SETEXT: u32 = 32
+pub const F_FENCED: u32 = 64
+pub const F_ORDERED: u32 = 128
+pub const F_TIGHT: u32 = 256
+pub const F_HEAD: u32 = 512
+pub const F_CHECKED: u32 = 1024
+pub const F_LABEL: u32 = 2048
+/// The "title" key exists, perhaps as None.
+pub const F_TITLE: u32 = 4096
+pub const F_INFO: u32 = 8192
+pub const F_START: u32 = 16384
+pub const F_NEWLINES: u32 = 32768
+
+@derive(Copy)
+pub struct Tok {
+    pub ty: u8 = 0
+    pub x: u8 = 0
+    pub dep: u16 = 0
+    pub fl: u32 = 0
+    pub raw: Sp = Sp { a: 0, b: 0 }
+    pub n: u64 = 0
+    pub y: u32 = 0
+    pub first: u32 = 0
+    pub last: u32 = 0
+    pub next: u32 = 0
+}
+
+/// The strings of a link, or of whatever else has more than one.
+@derive(Copy)
+pub struct Lk {
+    pub url: Sp = NIL
+    pub title: Sp = NIL
+    pub label: Sp = NIL
+    pub key: Sp = NIL
+    pub auto: Sp = NIL
+}
+
+/// Keys in insertion order with an open hash table over them. Keys and values are pieces of the pool.
+pub struct Dict {
+    pub slots: Vec<u32>
+    pub keys: Vec<Sp>
+    pub vals: Vec<Lk>
+}
+
+pub struct Env {
+    pub refs: Dict
+    pub foots: Dict
+    /// Per footnote definition: its number once used, or 0.
+    pub fnum: Vec<u64>
+    pub notes: Vec<u64>
+    pub abbrs: Dict
+    /// Abbreviations by first byte, longest first; built when first needed.
+    pub order: Vec<u64>
+    pub ordered: bool
+    /// The Python state whose env this stands for, or 0 when the tables above are all there is.
+    pub py: u64
+    /// Whether that env has any links.
+    pub linked: bool
+}
+
+pub struct Cfg {
+    pub escape: bool
+    pub spoiler: bool
+    pub hard: bool
+    pub tasks: bool
+    pub abbr: bool
+    /// Block tokens are kept in Python, because Python rules may look at them.
+    pub py: bool
+    /// No rule hides where it can start, so text is skipped from trigger to trigger.
+    pub fast: bool
+    pub ptext: bool
+    pub max_block: u64
+    pub max_inline: u64
+    pub hooks: u64
+    pub harm: u64
+    pub seed: u64
+    pub call: u64
+    pub fill: u64
+    /// Rule lists: 0 root, 1 quote, 2 list, 3 quote and 4 list without containers, 5 quote without quotes;
+    /// more are those Python asked for.
+    pub sets: Vec<Vec<u8>>
+    /// Per set: whether a line that starts with a letter can match.
+    pub letters: Vec<bool>
+    pub irules: Vec<u8>
+    /// Per rule: whether its parse function is Python's. Rules from 32 on are Python's altogether.
+    pub how: Vec<bool>
+    pub ihow: Vec<bool>
+    pub emph: bool
+    /// The bytes an inline rule can start with.
+    pub trig: Vec<u8>
+    /// Characters beyond ASCII that rules of Python's start with; their first bytes have a 2 in `trig`.
+    pub wide: Vec<u32>
+    pub protos: Vec<Vec<u8>>
+}
+
+pub struct Eng {
+    pub pool: std.bytes.Bytes
+    pub toks: Vec<Tok>
+    pub links: Vec<Lk>
+    pub envs: Vec<Env>
+    pub env: u64
+    pub cfg: Cfg
+    /// Python's functions and constants; see objects.blood.
+    pub api: Vec<u64>
+    /// 0, or what to raise: 1 a Python callback failed, 2 IndexError, 3 a URL that cannot be encoded,
+    /// 4 too deep, 5 ValueError.
+    pub err: u64
+    pub errat: Sp
+    pub level: u64
+}
+
+pub fn Dict.new() -> Dict { Dict { slots: [], keys: [], vals: [] } }
+pub fn Env.new() -> Env {
+    Env { refs: Dict.new(), foots: Dict.new(), fnum: [], notes: [], abbrs: Dict.new(), order: [], ordered: false, py: 0, linked: false }
+}
+
+@overflow(wrap)
+fn hash(d: [u8], seed: u64) -> u64 {
+    let h: u64 = seed ^ 0x9E3779B97F4A7C15
+    for b in d {
+        h = (h ^ b.to_u64()) * 0x100000001B3
+        h = h ^ (h >> 29)
+    }
+    h = h * 0xBF58476D1CE4E5B9
+    h ^ (h >> 32)
+}
+
+/// The number of a key, or NONE.
+pub fn Dict.at(t: Dict, d: [u8], k: [u8], seed: u64) -> u64 {
+    if t.slots.len() == 0 { return NONE }
+    let mask = t.slots.len() - 1
+    let i = hash(k, seed) & mask
+    while t.slots[i] != 0 {
+        let j = (t.slots[i] - 1).to_u64()
+        if same(d, t.keys[j], k) { return j }
+        i = (i + 1) & mask
+    }
+    NONE
+}
+
+pub fn Dict.add(mut t: Dict, d: [u8], k: Sp, v: Lk, seed: u64) {
+    if (t.keys.len() + 1) * 2 > t.slots.len() {
+        let n: u64 = if t.slots.len() == 0 { 16 } else { t.slots.len() * 2 }
+        t.slots = Vec.filled<u32>(n, 0)
+        for j in 0..t.keys.len() { place(mut t.slots, hash(d[t.keys[j].a..t.keys[j].b], seed), j) }
+    }
+    place(mut t.slots, hash(d[k.a..k.b], seed), t.keys.len())
+    t.keys.push(k)
+    t.vals.push(v)
+}
+fn place(mut s: Vec<u32>, h: u64, j: u64) {
+    let mask = s.len() - 1
+    let i = h & mask
+    while s[i] != 0 { i = (i + 1) & mask }
+    s[i] = (j + 1).to_u32()
+}
+
+// ---- pool ----
+
+pub fn put(mut e: Eng, d: [u8]) -> Sp {
+    let a = e.pool.len()
+    e.pool.push_bytes(d)
+    Sp { a, b: e.pool.len() }
+}
+/// Copies a piece of the pool to its end.
+pub fn again(mut e: Eng, s: Sp) -> Sp {
+    let a = e.pool.len()
+    e.pool.resize(a + s.len(), 0)
+    e.pool.copy_within(a, s.a, s.len())
+    Sp { a, b: e.pool.len() }
+}
+/// a + b, without copying when they already touch.
+pub fn join(mut e: Eng, a: Sp, b: Sp) -> Sp {
+    if a.b == b.a { return Sp { a: a.a, b: b.b } }
+    if a.len() == 0 { return b }
+    if b.len() == 0 { return a }
+    let s = if a.b == e.pool.len() { a } else { again(mut e, a) }
+    let t = again(mut e, b)
+    Sp { a: s.a, b: t.b }
+}
+pub fn put_unescaped(mut e: Eng, s: Sp) -> Sp {
+    if std.bytes.find_byte(e.pool.view_of(), s.a, s.b, '\\') == s.b { return s }
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    unescape_char(mut o, e.pool.view_range(s.a, s.b))
+    put(mut e, o.view_of())
+}
+pub fn put_url(mut e: Eng, s: Sp) -> Sp {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let ok = escape_url(mut o, e.pool.view_range(s.a, s.b))
+    if !ok && e.err == 0 {
+        e.err = 3
+        e.errat = s
+    }
+    put(mut e, o.view_of())
+}
+pub fn put_key(mut e: Eng, s: Sp) -> Sp {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    unikey(mut o, e.pool.view_range(s.a, s.b))
+    put(mut e, o.view_of())
+}
+
+// ---- tokens ----
+
+pub fn tok(mut e: Eng, t: Tok) -> u32 {
+    e.toks.push(t)
+    (e.toks.len() - 1).to_u32()
+}
+pub fn text_tok(mut e: Eng, raw: Sp) -> u32 { tok(mut e, Tok { ty: T_TEXT, raw }) }
+
+/// Hangs `ids` under `p`.
+pub fn adopt(mut e: Eng, p: u32, ids: [u32]) {
+    let pi = p.to_u64()
+    for id in ids {
+        let i = id.to_u64()
+        e.toks[i].next = 0
+        if e.toks[pi].first == 0 { e.toks[pi].first = id } else {
+            let l = e.toks[pi].last.to_u64()
+            e.toks[l].next = id
+        }
+        e.toks[pi].last = id
+        if e.toks[i].dep >= e.toks[pi].dep { e.toks[pi].dep = e.toks[i].dep + 1 }
+    }
+    e.toks[pi].fl = e.toks[pi].fl | F_KIDS
+    if e.toks[pi].dep == 0 { e.toks[pi].dep = 1 }
+}

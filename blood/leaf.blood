@@ -1,0 +1,359 @@
+/// The small functions the Python modules offer one by one.
+namespace mistune
+
+/// A text to a text. `n` and `x` are what the operation takes besides.
+@export("mb_text")
+pub fn mb_text(op: u64, n: u64, d: [u8], x: [u8], sink: u64, errs: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } { text_op(op, n, d, x, sink, errs) } }
+}
+
+fn text_op(op: u64, n: u64, d: [u8], x: [u8], sink: u64, errs: u64) -> u64 needs { Py } {
+    let o = std.bytes.Bytes.with_capacity(d.len() + 16)
+    match op {
+        0 => safe_entity(mut o, d)
+        1 => if !escape_url(mut o, d) { return 0 }
+        2 => unikey(mut o, d)
+        3 => unescape(mut o, d)
+        4 => striptags(mut o, d)
+        5 => unescape_char(mut o, d)
+        6 => escape(mut o, d)
+        7 => escape_some(mut o, d)
+        8 => expand_tabs(mut o, d, n, false)
+        9 => tab_to(mut o, d, x)
+        10 => {
+            let (k, nl) = strip_end(d)
+            o.push_bytes(d[0..k])
+            if nl { o.push_byte('\n') }
+        }
+        11 => note_text(mut o, d)
+        20 => md_text(mut o, d)
+        21 => for c in d {
+            if c == '\\' || c == '"' { o.push_byte('\\') }
+            o.push_byte(c)
+        }
+        22 => md_prefix(mut o, d)
+        23 => md_code(mut o, d)
+        24 => md_fence(mut o, d)
+        25 => md_cell(mut o, d)
+        26 => md_heading(mut o, d)
+        27 => list_text(mut o, d, x)
+        28 => indent_all(mut o, d, x, n != 0)
+        _ => {}
+    }
+    Py.text(sink, o.view_of(), errs)
+}
+
+fn escape_some(mut o: std.bytes.Bytes, d: [u8]) {
+    for c in d { if c == '&' { o.push_str("&amp;") } else if c == '<' { o.push_str("&lt;") } else if c == '>' { o.push_str("&gt;") } else { o.push_byte(c) } }
+}
+
+/// ^( {0,3})\t becomes \1 and `x`.
+fn tab_to(mut o: std.bytes.Bytes, d: [u8], x: [u8]) {
+    let p: u64 = 0
+    while p < d.len() {
+        let e = next_line(d, p, d.len())
+        let k = p
+        while k < d.len() && k - p < 3 && d[k] == ' ' { k += 1 }
+        if k < d.len() && d[k] == '\t' {
+            o.push_bytes(d[p..k])
+            o.push_bytes(x)
+            p = k + 1
+        }
+        o.push_bytes(d[p..e])
+        p = e
+    }
+}
+
+/// The source of a footnote, less its indentation: "p" before what is a single paragraph and "b" before blocks.
+fn note_text(mut o: std.bytes.Bytes, d: [u8]) {
+    let all = Sp { a: 0, b: d.len() }
+    let l = split_line(d, all)
+    while l.end < d.len() {
+        l = split_line(d, Sp { a: l.end, b: d.len() })
+        if l.s.len() > 0 {
+            let n = count_chars(d, l.s.a, lstrip(d, l.s).a)
+            let t = std.bytes.Bytes.with_capacity(d.len())
+            trim_lines(mut t, d, n, true)
+            let s = strip(t.view_of(), Sp { a: 0, b: t.len() })
+            o.push_byte('b')
+            o.push_bytes(t.view_range(s.a, s.b))
+            o.push_byte('\n')
+            return
+        }
+    }
+    let s = strip(d, all)
+    o.push_byte('p')
+    o.push_bytes(d[s.a..s.b])
+}
+
+// ---- Markdown written back ----
+
+/// &(?:#[0-9]+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+); at `i`: the place after it, or NONE.
+fn any_ref(d: [u8], i: u64) -> u64 {
+    let n = d.len()
+    let p = i + 1
+    if p >= n { return NONE }
+    let s = p
+    if d[p] == '#' {
+        p += 1
+        if p < n && (d[p] == 'x' || d[p] == 'X') {
+            p += 1
+            s = p
+            while p < n && hex(d[p]) < 16 { p += 1 }
+        } else {
+            s = p
+            while p < n && d[p] >= '0' && d[p] <= '9' { p += 1 }
+        }
+    } else {
+        if !ascii_alpha(d[p]) { return NONE }
+        s = p + 1
+        p += 1
+        while p < n && ascii_alnum(d[p]) { p += 1 }
+    }
+    if p > s && p < n && d[p] == ';' { p + 1 } else { NONE }
+}
+
+fn md_text(mut o: std.bytes.Bytes, d: [u8]) {
+    let marks = d.len() > 0
+    for c in d { if c != '*' && c != '_' { marks = false } }
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if marks { o.push_byte('\\') } else if c == '&' {
+            let e = any_ref(d, i)
+            if e != NONE {
+                o.push_bytes(d[i..e])
+                i = e
+                continue
+            }
+            o.push_byte('\\')
+        } else if c == '\\' || c == '`' || c == '<' || c == '!' { o.push_byte('\\') }
+        o.push_byte(c)
+        i += 1
+    }
+}
+
+/// Escapes what would start a list, a heading or a quote on each line.
+fn md_prefix(mut o: std.bytes.Bytes, d: [u8]) {
+    let p: u64 = 0
+    let n = d.len()
+    loop {
+        let e = eol(d, p, n)
+        let i = lstrip(d, Sp { a: p, b: e }).a
+        let k = i
+        if i < e {
+            let c = d[i]
+            if c == '>' { k = i + 1 } else if c == '#' {
+                while k < e && d[k] == '#' { k += 1 }
+                if k - i > 6 { k = i }
+            } else {
+                k = bullet(d, i, e, 0)
+                if k == NONE { k = i }
+            }
+        }
+        if k > i && (k == e || is_space(decode(d, k).c)) {
+            o.push_bytes(d[p..k - 1])
+            o.push_byte('\\')
+            o.push_bytes(d[k - 1..e])
+        } else { o.push_bytes(d[p..e]) }
+        if e >= n { break }
+        o.push_byte('\n')
+        p = e + 1
+    }
+}
+
+fn md_code(mut o: std.bytes.Bytes, d: [u8]) {
+    let n = d.len()
+    let most: u64 = 0
+    let run: u64 = 0
+    let some = false
+    for c in d {
+        run = if c == '`' { run + 1 } else { 0 }
+        if run > most { most = run }
+        if c != ' ' { some = true }
+    }
+    let pad = n > 0 && (d[0] == '`' || d[n - 1] == '`' || (d[0] == ' ' && d[n - 1] == ' ' && some))
+    for _ in 0..most + 1 { o.push_byte('`') }
+    if pad { o.push_byte(' ') }
+    o.push_bytes(d)
+    if pad { o.push_byte(' ') }
+    for _ in 0..most + 1 { o.push_byte('`') }
+}
+
+/// A fence that does not occur in the code.
+fn md_fence(mut o: std.bytes.Bytes, d: [u8]) {
+    let ticks: u64 = 0
+    let waves = false
+    let p: u64 = 0
+    while p < d.len() {
+        let i = p
+        while i < d.len() && i - p < 3 && d[i] == ' ' { i += 1 }
+        let k = i
+        while k < d.len() && (d[k] == '`' || d[k] == '~') { k += 1 }
+        if k > i { if d[i] == '`' { if k - i > ticks { ticks = k - i } } else { waves = true } }
+        p = next_line(d, p, d.len())
+    }
+    if ticks == 0 { o.push_str("```") } else if !waves { o.push_str("~~~") } else { for _ in 0..ticks + 1 { o.push_byte('`') } }
+}
+
+fn md_cell(mut o: std.bytes.Bytes, d: [u8]) {
+    let t = std.bytes.Bytes.with_capacity(d.len() + 8)
+    let i: u64 = 0
+    while i < d.len() {
+        let c = d[i]
+        if c == '\\' && i + 1 < d.len() && d[i + 1] != '\n' {
+            t.push_byte(c)
+            i += 1
+            c = d[i]
+        } else if c == '|' { t.push_byte('\\') }
+        t.push_byte(if c == '\n' { ' ' } else { c })
+        i += 1
+    }
+    let s = strip(t.view_of(), Sp { a: 0, b: t.len() })
+    o.push_bytes(t.view_range(s.a, s.b))
+}
+
+fn md_heading(mut o: std.bytes.Bytes, d: [u8]) {
+    let e = d.len()
+    if e > 0 && d[e - 1] == '\n' { e -= 1 }
+    let h = e
+    while h > 0 && d[h - 1] == '#' { h -= 1 }
+    if h < e && (h == 0 || blank(d[h - 1])) {
+        o.push_bytes(d[0..h])
+        o.push_byte('\\')
+        o.push_bytes(d[h..])
+    } else { o.push_bytes(d) }
+}
+
+/// An item's text behind its marker `x`, the other lines indented as far.
+fn list_text(mut o: std.bytes.Bytes, d: [u8], x: [u8]) {
+    let w = count_chars(x, 0, x.len())
+    let n = d.len()
+    if n > 0 && d[n - 1] == '\n' { n -= 1 }
+    let e = eol(d, 0, n)
+    o.push_bytes(x)
+    o.push_bytes(d[0..e])
+    o.push_byte('\n')
+    while e < n {
+        let p = e + 1
+        e = eol(d, p, n)
+        if e > p {
+            for _ in 0..w { o.push_byte(' ') }
+            o.push_bytes(d[p..e])
+        }
+        o.push_byte('\n')
+    }
+}
+
+/// `x` before every line, or before those that are not blank.
+fn indent_all(mut o: std.bytes.Bytes, d: [u8], x: [u8], all: bool) {
+    let p: u64 = 0
+    while p < d.len() {
+        let l = split_line(d, Sp { a: p, b: d.len() })
+        if all || lstrip(d, Sp { a: p, b: l.end }).a < l.end { o.push_bytes(x) }
+        o.push_bytes(d[p..l.end])
+        p = l.end
+    }
+}
+
+// ---- links ----
+
+/// Parts of a link at `p`. op 0 text in brackets, 1 label, 2 destination, 3 title up to `max`, 4 the whole after "(".
+/// out: found, from, to, next, and for 4 the title's from and to (NONE without one).
+@export("mb_link")
+pub fn mb_link(op: u64, d: [u8], p: u64, max: u64, block: u64, mut out: [u64]) -> u64 {
+    let n = d.len()
+    let g = MISS
+    out[0] = 0
+    out[3] = p
+    if p > n { return 0 }
+    match op {
+        0 => {
+            let level: u64 = 1
+            let i = p
+            // An odd number of backslashes before `p` escapes what is there.
+            let k = p
+            while k > 0 && d[k - 1] == '\\' { k -= 1 }
+            if (p - k) % 2 == 1 && i < n { i += 1 }
+            while i < n {
+                if d[i] == '\\' {
+                    i += 1
+                    if i < n { i += 1 }
+                    continue
+                }
+                if d[i] == '[' { level += 1 } else if d[i] == ']' {
+                    level -= 1
+                    if level == 0 {
+                        g = Got { s: Sp { a: p, b: i }, end: i + 1 }
+                        break
+                    }
+                }
+                i += 1
+            }
+            if g.end == NONE { out[3] = n }
+        }
+        1 => { g = link_label(d, p, n) }
+        2 => { g = link_href(d, p, n, block != 0, max) }
+        3 => { g = link_title(d, p, if max < n { max } else { n }) }
+        _ => {
+            g = link_href(d, p, n, false, max)
+            if g.end == NONE { out[3] = g.s.a }
+            if g.end != NONE {
+                let t = link_title(d, g.end, n)
+                let q = if t.end != NONE { t.end } else { g.end }
+                while q < n && ascii_ws(d[q]) { q += 1 }
+                if q >= n || d[q] != ')' {
+                    out[3] = q
+                    return 0
+                }
+                g.end = q + 1
+                out[4] = if t.end != NONE && t.s.len() > 0 { t.s.a } else { NONE }
+                out[5] = t.s.b
+            }
+        }
+    }
+    if g.end == NONE { return 0 }
+    out[0] = 1
+    out[1] = g.s.a
+    out[2] = g.s.b
+    out[3] = g.end
+    1
+}
+
+/// Where a mark can close, or where runs of backticks are (as length, start), as a JSON list.
+@export("mb_marks")
+pub fn mb_marks(d: [u8], w: [u8], formatting: u64, sink: u64, errs: u64) -> u64 {
+    provide { std.Unsafe } { provide { Py } { marks(d, w, formatting, sink, errs) } }
+}
+fn marks(d: [u8], w: [u8], formatting: u64, sink: u64, errs: u64) -> u64 needs { Py } {
+    let o = std.bytes.Bytes.new()
+    o.push_byte('[')
+    let n = d.len()
+    let all = Sp { a: 0, b: n }
+    let i: u64 = 0
+    let c: u64 = 0
+    let at: u64 = 0
+    let first = true
+    while i < n && w.len() > 0 {
+        i = std.bytes.find(d, i, n, w)
+        if i >= n { break }
+        c += count_chars(d, at, i)
+        at = i
+        let len = w.len()
+        if formatting == 2 { len = run_of(d, i, n, w[0]) - i }
+        let q = i + len
+        if formatting != 1 || ((q >= n || d[q] != w[0] || (q + len <= n && same(d, Sp { a: q, b: q + len }, w))) && closes_after(d, all, i, w[0])) {
+            if !first { o.push_byte(',') }
+            first = false
+            if formatting == 2 {
+                o.push_u64(len)
+                o.push_byte(',')
+            }
+            o.push_u64(c)
+        }
+        i += if formatting == 2 { len } else { 1 }
+        while i < n && cont(d[i]) { i += 1 }
+    }
+    o.push_byte(']')
+    Py.text(sink, o.view_of(), errs)
+}
