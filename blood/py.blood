@@ -1,0 +1,23 @@
+/// The one way out to Python: function addresses handed over by the wrapper.
+namespace mistune
+
+pub extern service Py {
+    /// PyUnicode_DecodeUTF8(bytes, length, errors): the new string.
+    @indirect fn text(f: u64, d: [u8], errors: u64) -> u64;
+    /// PyDict_New()
+    @indirect fn make(f: u64) -> u64;
+    /// PyList_New(length)
+    @indirect fn make_list(f: u64, n: i64) -> u64;
+    /// PyDict_SetItem(dict, key, value), which takes references of its own
+    @indirect fn set(f: u64, d: u64, k: u64, v: u64) -> i32;
+    /// PyList_Append(list, value), likewise
+    @indirect fn append(f: u64, l: u64, v: u64) -> i32;
+    /// PyLong_FromUnsignedLongLong(number)
+    @indirect fn num(f: u64, n: u64) -> u64;
+    /// Py_DecRef(object)
+    @indirect fn drop(f: u64, v: u64);
+    /// The session callback: an operation, its numbers and its bytes.
+    @indirect fn call(f: u64, op: i64, @ptr mut args: [i64], d: [u8]) -> i64;
+    /// Copies the bytes the last call left waiting.
+    @indirect fn fill(f: u64, @ptr mut out: [u8], n: u64) -> i64;
+}

@@ -1,0 +1,340 @@
+/// Tokens to HTML.
+namespace mistune
+
+
+fn text_of(e: Eng, mut o: std.bytes.Bytes, s: Sp) {
+    let d = e.pool.view_range(s.a, s.b)
+    if e.cfg.escape { escape(mut o, d) } else { safe_entity(mut o, d) }
+}
+
+/// The inline tokens of a block's text.
+pub fn inline_of(mut e: Eng, raw: Sp) -> Vec<u32> needs { Py } {
+    let d = e.pool.view_of()
+    let s = raw
+    while s.a < s.b && ascii_ws(d[s.a]) { s.a += 1 }
+    while s.b > s.a && ascii_ws(d[s.b - 1]) { s.b -= 1 }
+    let i = Inl.new(s, 0)
+    parse_inline(mut e, mut i)
+    i.toks
+}
+
+/// Renders what a token holds. Text that is still source goes through the inline parser and is then forgotten.
+fn inner(mut e: Eng, mut o: std.bytes.Bytes, id: u32) needs { Py } {
+    let t = e.toks[id.to_u64()]
+    if (t.fl & F_TEXT) != 0 {
+        let a = e.toks.len()
+        let b = e.links.len()
+        let c = e.pool.len()
+        for k in inline_of(mut e, t.raw) { render(mut e, mut o, k) }
+        if e.err == 0 {
+            e.toks.truncate(a)
+            e.links.truncate(b)
+            e.pool.truncate(c)
+        }
+        return
+    }
+    let c = t.first
+    while c != 0 {
+        render(mut e, mut o, c)
+        c = e.toks[c.to_u64()].next
+    }
+}
+
+fn tagged(mut e: Eng, mut o: std.bytes.Bytes, id: u32, a: str, b: str) needs { Py } {
+    o.push_str(a)
+    inner(mut e, mut o, id)
+    o.push_str(b)
+}
+
+fn attr(mut o: std.bytes.Bytes, name: str, v: [u8]) {
+    o.push_str(name)
+    safe_entity(mut o, v)
+    o.push_byte('"')
+}
+
+pub fn render(mut e: Eng, mut o: std.bytes.Bytes, id: u32) needs { Py } {
+    let t = e.toks[id.to_u64()]
+    match t.ty {
+        T_TEXT => text_of(e, mut o, t.raw)
+        T_EM => tagged(mut e, mut o, id, "<em>", "</em>")
+        T_STRONG => tagged(mut e, mut o, id, "<strong>", "</strong>")
+        T_LINK => {
+            let l = e.links[t.y.to_u64()]
+            url_attr(e, mut o, "<a href=\"", l.url)
+            if l.title.has() && l.title.len() > 0 { attr(mut o, " title=\"", e.pool.view_range(l.title.a, l.title.b)) }
+            tagged(mut e, mut o, id, ">", "</a>")
+        }
+        T_IMAGE => {
+            let l = e.links[t.y.to_u64()]
+            let x = std.bytes.Bytes.new()
+            inner(mut e, mut x, id)
+            let alt = std.bytes.Bytes.with_capacity(x.len())
+            striptags(mut alt, x.view_of())
+            url_attr(e, mut o, "<img src=\"", l.url)
+            attr(mut o, " alt=\"", alt.view_of())
+            if l.title.has() && l.title.len() > 0 { attr(mut o, " title=\"", e.pool.view_range(l.title.a, l.title.b)) }
+            o.push_str(" />")
+        }
+        T_CODESPAN => {
+            o.push_str("<code>")
+            escape(mut o, e.pool.view_range(t.raw.a, t.raw.b))
+            o.push_str("</code>")
+        }
+        T_LINEBREAK => o.push_str("<br />\n")
+        T_SOFTBREAK => o.push_byte('\n')
+        T_INLINE_HTML => {
+            let d = e.pool.view_range(t.raw.a, t.raw.b)
+            if e.cfg.escape { escape(mut o, d) } else { o.push_bytes(d) }
+        }
+        T_PARA => tagged(mut e, mut o, id, "<p>", "</p>\n")
+        T_HEADING => {
+            let h = (t.n + 48).to_u8()
+            o.push_str("<h")
+            o.push_byte(h)
+            tagged(mut e, mut o, id, ">", "</h")
+            o.push_byte(h)
+            o.push_str(">\n")
+        }
+        T_BLANK => {}
+        T_HR => o.push_str("<hr />\n")
+        T_BLOCK_TEXT => inner(mut e, mut o, id)
+        T_CODE => {
+            o.push_str("<pre><code")
+            if (t.fl & F_INFO) != 0 {
+                let i = strip(e.pool.view_of(), e.links[t.y.to_u64()].url)
+                let x = std.bytes.Bytes.new()
+                safe_entity(mut x, e.pool.view_range(i.a, i.b))
+                let d = x.view_of()
+                let w = lstrip(d, Sp { a: 0, b: d.len() })
+                let p = w.a
+                while p < w.b {
+                    let c = decode(d, p)
+                    if is_space(c.c) { break }
+                    p += c.n
+                }
+                if p > w.a { attr(mut o, " class=\"language-", d[w.a..p]) } else if d.len() > 0 && e.err == 0 { e.err = 2 }
+            }
+            o.push_byte('>')
+            escape(mut o, e.pool.view_range(t.raw.a, t.raw.b))
+            o.push_str("</code></pre>\n")
+        }
+        T_QUOTE => tagged(mut e, mut o, id, "<blockquote>\n", "</blockquote>\n")
+        T_HTML => {
+            if e.cfg.escape {
+                let s = strip(e.pool.view_of(), t.raw)
+                o.push_str("<p>")
+                escape(mut o, e.pool.view_range(s.a, s.b))
+                o.push_str("</p>\n")
+            } else {
+                o.push_bytes(e.pool.view_range(t.raw.a, t.raw.b))
+                o.push_byte('\n')
+            }
+        }
+        T_LIST => {
+            if (t.fl & F_ORDERED) != 0 {
+                o.push_str("<ol")
+                if (t.fl & F_START) != 0 {
+                    o.push_str(" start=\"")
+                    o.push_u64(t.n)
+                    o.push_byte('"')
+                }
+                tagged(mut e, mut o, id, ">\n", "</ol>\n")
+            } else { tagged(mut e, mut o, id, "<ul>\n", "</ul>\n") }
+        }
+        T_ITEM => tagged(mut e, mut o, id, "<li>", "</li>\n")
+        T_TASK => {
+            let x = std.bytes.Bytes.new()
+            inner(mut e, mut x, id)
+            let d = x.view_of()
+            o.push_str("<li class=\"task-list-item\">")
+            let p: u64 = if starts(d, 0, d.len(), "<p>") { 3 } else { 0 }
+            o.push_bytes(d[0..p])
+            o.push_str(if (t.fl & F_CHECKED) != 0 { "<input class=\"task-list-item-checkbox\" type=\"checkbox\" disabled checked/>" } else { "<input class=\"task-list-item-checkbox\" type=\"checkbox\" disabled/>" })
+            o.push_bytes(d[p..])
+            o.push_str("</li>\n")
+        }
+        T_TABLE => tagged(mut e, mut o, id, "<table>\n", "</table>\n")
+        T_THEAD => tagged(mut e, mut o, id, "<thead>\n<tr>\n", "</tr>\n</thead>\n")
+        T_TBODY => tagged(mut e, mut o, id, "<tbody>\n", "</tbody>\n")
+        T_TROW => tagged(mut e, mut o, id, "<tr>\n", "</tr>\n")
+        T_CELL => {
+            let head = (t.fl & F_HEAD) != 0
+            o.push_str(if head { "  <th" } else { "  <td" })
+            if t.x != 0 {
+                o.push_str(" style=\"text-align:")
+                o.push_str(align_name(t.x))
+                o.push_byte('"')
+            }
+            tagged(mut e, mut o, id, ">", if head { "</th>\n" } else { "</td>\n" })
+        }
+        T_DL => tagged(mut e, mut o, id, "<dl>\n", "</dl>\n")
+        T_DT => tagged(mut e, mut o, id, "<dt>", "</dt>\n")
+        T_DD => tagged(mut e, mut o, id, "<dd>", "</dd>\n")
+        T_FNREF => {
+            o.push_str("<sup class=\"footnote-ref\" id=\"fnref-")
+            o.push_u64(t.n)
+            o.push_str("\"><a href=\"#fn-")
+            o.push_u64(t.n)
+            o.push_str("\">")
+            o.push_u64(t.n)
+            o.push_str("</a></sup>")
+        }
+        T_FNS => tagged(mut e, mut o, id, "<section class=\"footnotes\">\n<ol>\n", "</ol>\n</section>\n")
+        T_FN => {
+            let x = std.bytes.Bytes.new()
+            inner(mut e, mut x, id)
+            let d = x.view_of()
+            let n = rstrip(d, Sp { a: 0, b: d.len() }).b
+            let para = n >= 4 && starts(d, n - 4, n, "</p>")
+            o.push_str("<li id=\"fn-")
+            o.push_u64(t.n)
+            o.push_str("\">")
+            o.push_bytes(d[0..(if para { n - 4 } else { n })])
+            if !para { o.push_byte('\n') }
+            o.push_str("<a href=\"#fnref-")
+            o.push_u64(t.n)
+            o.push_str("\" class=\"footnote\">&#8617;</a>")
+            if para { o.push_str("</p>") }
+            o.push_str("</li>\n")
+        }
+        T_BMATH => {
+            o.push_str("<div class=\"math\">$$$$\n")
+            safe_entity(mut o, e.pool.view_range(t.raw.a, t.raw.b))
+            o.push_str("\n$$$$</div>\n")
+        }
+        T_IMATH => {
+            o.push_str("<span class=\"math\">\\(")
+            safe_entity(mut o, e.pool.view_range(t.raw.a, t.raw.b))
+            o.push_str("\\)</span>")
+        }
+        T_RUBY => {
+            let l = e.links[t.y.to_u64()]
+            o.push_str("<ruby>")
+            o.push_bytes(e.pool.view_range(t.raw.a, t.raw.b))
+            o.push_str("<rt>")
+            o.push_bytes(e.pool.view_range(l.title.a, l.title.b))
+            o.push_str("</rt></ruby>")
+        }
+        T_ABBR => {
+            let l = e.links[t.y.to_u64()]
+            o.push_str("<abbr")
+            if l.title.len() > 0 {
+                o.push_str(" title=\"")
+                escape(mut o, e.pool.view_range(l.title.a, l.title.b))
+                o.push_byte('"')
+            }
+            tagged(mut e, mut o, id, ">", "</abbr>")
+        }
+        T_DEL => tagged(mut e, mut o, id, "<del>", "</del>")
+        T_MARK => tagged(mut e, mut o, id, "<mark>", "</mark>")
+        T_INS => tagged(mut e, mut o, id, "<ins>", "</ins>")
+        T_SUP => tagged(mut e, mut o, id, "<sup>", "</sup>")
+        T_SUB => tagged(mut e, mut o, id, "<sub>", "</sub>")
+        T_BSPOIL => tagged(mut e, mut o, id, "<div class=\"spoiler\">\n", "</div>\n")
+        T_ISPOIL => tagged(mut e, mut o, id, "<span class=\"spoiler\">", "</span>")
+        _ => {}
+    }
+}
+
+pub fn align_name(x: u8) -> str { if x == 1 { "left" } else if x == 2 { "center" } else { "right" } }
+
+fn url_attr(e: Eng, mut o: std.bytes.Bytes, name: str, s: Sp) {
+    let d = e.pool.view_range(s.a, s.b)
+    o.push_str(name)
+    if safe_url(e.cfg, d) { safe_entity(mut o, d) } else { o.push_str("#harmful-link") }
+    o.push_byte('"')
+}
+
+// ---- which links are safe ----
+
+fn unquote(mut o: std.bytes.Bytes, d: [u8]) {
+    let i: u64 = 0
+    let n = d.len()
+    while i < n {
+        if d[i] != '%' || i + 2 >= n || hex(d[i + 1]) > 15 || hex(d[i + 2]) > 15 {
+            o.push_byte(d[i])
+            i += 1
+            continue
+        }
+        // A run of escapes is decoded as UTF-8; what is not valid becomes U+FFFD.
+        let r = std.bytes.Bytes.new()
+        while i + 2 < n && d[i] == '%' && hex(d[i + 1]) < 16 && hex(d[i + 2]) < 16 {
+            r.push_byte((hex(d[i + 1]) * 16 + hex(d[i + 2])).to_u8())
+            i += 3
+        }
+        let v = r.view_of()
+        let k: u64 = 0
+        while k < v.len() {
+            let w = valid(v, k)
+            if w == 0 {
+                push_cp(mut o, 0xFFFD)
+                k += 1
+            } else {
+                o.push_bytes(v[k..k + w])
+                k += w
+            }
+        }
+    }
+}
+/// How many bytes of valid UTF-8 one character takes at `i`, or 0.
+fn valid(d: [u8], i: u64) -> u64 {
+    if d[i] < 0x80 { return 1 }
+    let w: u64 = if d[i] >= 0xF0 { 4 } else if d[i] >= 0xE0 { 3 } else { 2 }
+    if d[i] < 0xC2 || d[i] > 0xF4 || i + w > d.len() { return 0 }
+    for k in 1..w { if !cont(d[i + k]) { return 0 } }
+    let c = decode(d, i).c
+    if (w == 3 && (c < 0x800 || (c >= 0xD800 && c < 0xE000))) || (w == 4 && (c < 0x10000 || c > 0x10FFFF)) { 0 } else { w }
+}
+
+const SAFE: [str; 12] = ["http:", "https:", "mailto:", "tel:", "ftp:", "ftps:", "irc:", "ircs:", "data:image/gif;", "data:image/png;", "data:image/jpeg;", "data:image/webp;"]
+
+fn safe_url(c: Cfg, d: [u8]) -> bool {
+    if c.harm == 1 { return true }
+    let u = std.bytes.Bytes.with_capacity(d.len())
+    u.push_bytes(d)
+    for _ in 0..3 {
+        if std.bytes.find_byte(u.view_of(), 0, u.len(), '%') == u.len() { break }
+        let o = std.bytes.Bytes.with_capacity(u.len())
+        unquote(mut o, u.view_of())
+        u = move o
+    }
+    let l = std.bytes.Bytes.with_capacity(u.len())
+    let i: u64 = 0
+    while i < u.len() {
+        let k = decode(u.view_of(), i)
+        if k.c == 0x212A { l.push_byte('k') } else if k.c >= 'A' && k.c <= 'Z' { l.push_byte((k.c + 32).to_u8()) } else { push_cp(mut l, k.c) }
+        i += k.n
+    }
+    let v = l.view_of()
+    let a = lstrip(v, Sp { a: 0, b: v.len() }).a
+    let n = v.len()
+    for p in c.protos {
+        if p.len() <= n - a && same(v, Sp { a, b: a + p.len() }, p[..]) { return true }
+    }
+    if c.harm != 2 { for p in SAFE { if starts(v, a, n, p) { return true } } }
+    if a < n && (v[a] == '/' || v[a] == '#' || v[a] == '?') { return true }
+    let s = if a < n { std.bytes.find_byte(v, a, n, '/') } else { n }
+    a == s || std.bytes.find_byte(v, a, s, ':') == s
+}
+
+@export("mb_safe_url")
+pub fn mb_safe_url(d: [u8], protos: [u8], only: u64) -> u64 {
+    let c = Cfg.new()
+    // The caller may have a list of its own in place of the usual one.
+    if only != 0 { c.harm = 2 }
+    read_protos(mut c, protos)
+    if safe_url(c, d) { 1 } else { 0 }
+}
+
+/// Protocols are separated by a zero byte.
+pub fn read_protos(mut c: Cfg, d: [u8]) {
+    let a: u64 = 0
+    for i in 0..d.len() {
+        if d[i] == 0 {
+            let v: Vec<u8> = []
+            v.push_bytes(d[a..i])
+            c.protos.push(move v)
+            a = i + 1
+        }
+    }
+}

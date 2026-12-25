@@ -1,0 +1,536 @@
+/// Bytes, code points and the small string rules every other file uses. Text is UTF-8 that may also hold
+/// lone surrogates, as Python strings can.
+namespace mistune
+
+/// "No position".
+pub const NONE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// A piece of the text pool: [a, b).
+@derive(Copy)
+pub struct Sp { pub a: u64, pub b: u64 }
+
+pub const NIL: Sp = Sp { a: 0xFFFF_FFFF_FFFF_FFFF, b: 0xFFFF_FFFF_FFFF_FFFF }
+
+@inline
+pub fn Sp.len(s: Sp) -> u64 { s.b - s.a }
+@inline
+pub fn Sp.has(s: Sp) -> bool { s.a != NONE }
+
+/// A code point and how many bytes it takes.
+@derive(Copy)
+pub struct Ch { pub c: u32, pub n: u64 }
+
+@inline
+pub fn decode(d: [u8], i: u64) -> Ch {
+    let b = d[i]
+    if b < 0x80 { Ch { c: b.to_u32(), n: 1 } } else { decode_wide(d, i) }
+}
+
+fn decode_wide(d: [u8], i: u64) -> Ch {
+    let b: u32 = d[i].to_u32()
+    let n = d.len()
+    if b >= 0xF0 && i + 3 < n {
+        return Ch { c: ((b & 7) << 18) | ((d[i + 1].to_u32() & 63) << 12) | ((d[i + 2].to_u32() & 63) << 6) | (d[i + 3].to_u32() & 63), n: 4 }
+    }
+    if b >= 0xE0 && i + 2 < n {
+        return Ch { c: ((b & 15) << 12) | ((d[i + 1].to_u32() & 63) << 6) | (d[i + 2].to_u32() & 63), n: 3 }
+    }
+    if b >= 0xC0 && i + 1 < n { return Ch { c: ((b & 31) << 6) | (d[i + 1].to_u32() & 63), n: 2 } }
+    Ch { c: b, n: 1 }
+}
+
+/// The code point that ends before `i`; `i` must be above `lo`.
+pub fn before(d: [u8], lo: u64, i: u64) -> Ch {
+    let p = i - 1
+    while p > lo && (d[p] & 0xC0) == 0x80 { p -= 1 }
+    let c = decode(d, p)
+    Ch { c: c.c, n: i - p }
+}
+
+@inline
+pub fn cont(b: u8) -> bool { (b & 0xC0) == 0x80 }
+
+pub fn count_chars(d: [u8], a: u64, b: u64) -> u64 {
+    let n: u64 = 0
+    for i in a..b { if !cont(d[i]) { n += 1 } }
+    n
+}
+
+/// The position `n` characters after `a`, or NONE past `b`.
+pub fn skip_chars(d: [u8], a: u64, b: u64, n: u64) -> u64 {
+    let p = a
+    let k = n
+    while k > 0 {
+        if p >= b { return NONE }
+        p += decode(d, p).n
+        k -= 1
+    }
+    p
+}
+
+pub fn push_cp(mut o: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        o.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        o.push_byte((0xC0 | (c >> 6)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        o.push_byte((0xE0 | (c >> 12)).to_u8())
+        o.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        o.push_byte((0xF0 | (c >> 18)).to_u8())
+        o.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        o.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// str.isspace(), which is also what \s matches.
+@inline
+pub fn is_space(c: u32) -> bool {
+    if c < 0x80 { (c >= 9 && c <= 13) || (c >= 28 && c <= 32) } else { wide_space(c) }
+}
+fn wide_space(c: u32) -> bool {
+    c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Whether `c` lies in one of the sorted [from, to) ranges.
+fn in_ranges(t: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = t.len() / 2
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if t[m * 2 + 1] <= c { lo = m + 1 } else { hi = m }
+    }
+    lo * 2 < t.len() && t[lo * 2] <= c
+}
+
+@inline
+pub fn ascii_alnum(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') }
+@inline
+pub fn ascii_alpha(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+@inline
+pub fn is_punct(b: u8) -> bool { (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126) }
+@inline
+pub fn blank(b: u8) -> bool { b == ' ' || b == '\t' }
+/// " \t\n\r\f"
+@inline
+pub fn ascii_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+pub fn is_alnum(c: u32) -> bool { if c < 0x80 { ascii_alnum(c.to_u8()) } else { in_ranges(ALNUM, c) } }
+pub fn is_digit(c: u32) -> bool { if c < 0x80 { c >= '0' && c <= '9' } else { in_ranges(DIGIT, c) } }
+/// The value of a decimal digit (\d), or 10.
+pub fn decimal(c: u32) -> u32 {
+    if c < 0x80 { return if c >= '0' && c <= '9' { c - '0' } else { 10 } }
+    let lo: u64 = 0
+    let hi = ZEROS.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if ZEROS[m] <= c { lo = m + 1 } else { hi = m }
+    }
+    if lo > 0 && c - ZEROS[lo - 1] < 10 { c - ZEROS[lo - 1] } else { 10 }
+}
+
+pub fn lstrip(d: [u8], s: Sp) -> Sp {
+    let a = s.a
+    while a < s.b {
+        let c = decode(d, a)
+        if !is_space(c.c) { break }
+        a += c.n
+    }
+    Sp { a, b: s.b }
+}
+pub fn rstrip(d: [u8], s: Sp) -> Sp {
+    let b = s.b
+    while b > s.a {
+        let c = before(d, s.a, b)
+        if !is_space(c.c) { break }
+        b -= c.n
+    }
+    Sp { a: s.a, b }
+}
+pub fn strip(d: [u8], s: Sp) -> Sp { rstrip(d, lstrip(d, s)) }
+
+pub fn starts(d: [u8], p: u64, end: u64, w: str) -> bool {
+    let k: [u8] = w
+    if p > end || end - p < k.len() { return false }
+    for i in 0..k.len() { if d[p + i] != k[i] { return false } }
+    true
+}
+
+pub fn same(d: [u8], a: Sp, w: [u8]) -> bool {
+    if a.len() != w.len() { return false }
+    for i in 0..w.len() { if d[a.a + i] != w[i] { return false } }
+    true
+}
+
+/// The end of the line at `p`: the place of its "\n", or `end`.
+@inline
+pub fn eol(d: [u8], p: u64, end: u64) -> u64 { if p >= end { end } else { std.bytes.find_byte(d, p, end, '\n') } }
+/// Like eol(), but after the "\n".
+@inline
+pub fn next_line(d: [u8], p: u64, end: u64) -> u64 {
+    let e = eol(d, p, end)
+    if e < end { e + 1 } else { end }
+}
+@inline
+pub fn skip_blank(d: [u8], p: u64, end: u64) -> u64 {
+    let i = p
+    while i < end && blank(d[i]) { i += 1 }
+    i
+}
+pub fn skip_space(d: [u8], p: u64, end: u64) -> u64 { lstrip(d, Sp { a: p, b: end }).a }
+
+pub fn find(d: [u8], from: u64, end: u64, w: str) -> u64 {
+    if from >= end { return NONE }
+    let k: [u8] = w
+    let r = std.bytes.find(d, from, end, k)
+    if r >= end { NONE } else { r }
+}
+
+/// Removes the backslash before ASCII punctuation.
+pub fn unescape_char(mut o: std.bytes.Bytes, d: [u8]) {
+    let i: u64 = 0
+    let s: u64 = 0
+    let n = d.len()
+    while i < n {
+        if d[i] == '\\' && i + 1 < n && is_punct(d[i + 1]) {
+            o.push_bytes(d[s..i])
+            s = i + 1
+            i += 2
+        } else { i += 1 }
+    }
+    o.push_bytes(d[s..n])
+}
+
+/// The `;` that ends a character reference whose text starts at `i`, or NONE.
+/// (#[0-9]{1,7};|#[xX][0-9a-fA-F]+;|[^\t\n\f <&#;]{1,32};)
+pub fn charref_end(d: [u8], i: u64, end: u64) -> u64 {
+    if i >= end { return NONE }
+    let p = i
+    if d[i] == '#' {
+        p += 1
+        if p < end && (d[p] == 'x' || d[p] == 'X') {
+            p += 1
+            let s = p
+            while p < end && hex(d[p]) < 16 { p += 1 }
+            return if p > s && p < end && d[p] == ';' { p } else { NONE }
+        }
+        let s = p
+        while p < end && d[p] >= '0' && d[p] <= '9' && p - s < 7 { p += 1 }
+        return if p > s && p < end && d[p] == ';' { p } else { NONE }
+    }
+    let k: u64 = 0
+    while p < end {
+        let b = d[p]
+        if b == ';' { return if k > 0 { p } else { NONE } }
+        if b == '\t' || b == '\n' || b == 12 || b == ' ' || b == '<' || b == '&' || b == '#' { return NONE }
+        if !cont(b) {
+            if k == 32 { return NONE }
+            k += 1
+        }
+        p += 1
+    }
+    NONE
+}
+
+pub fn hex(b: u8) -> u32 {
+    if b >= '0' && b <= '9' { (b - '0').to_u32() }
+    else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+    else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 }
+    else { 16 }
+}
+
+/// The index of an HTML 5 entity name, or NONE.
+fn entity(w: [u8]) -> u64 {
+    if w.len() == 0 || w[0] >= 128 { return NONE }
+    let names: [u8] = ENT_NAMES
+    let lo = ENT_FIRST[w[0].to_u64()].to_u64()
+    let hi = ENT_FIRST[w[0].to_u64() + 1].to_u64()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        let a = ENT_AT[m].to_u64()
+        let n = ENT_AT[m + 1].to_u64() - a
+        let i: u64 = 0
+        while i < n && i < w.len() && names[a + i] == w[i] { i += 1 }
+        if i == n && i == w.len() { return m }
+        if i == n || (i < w.len() && names[a + i] < w[i]) { lo = m + 1 } else { hi = m }
+    }
+    NONE
+}
+
+fn push_entity(mut o: std.bytes.Bytes, k: u64) {
+    let t: [u8] = ENT_TEXT
+    o.push_bytes(t[ENT_TEXT_AT[k].to_u64()..ENT_TEXT_AT[k + 1].to_u64()])
+}
+
+/// Writes what the reference `&` + d[i..=semi] stands for.
+fn push_charref(mut o: std.bytes.Bytes, d: [u8], i: u64, semi: u64) {
+    if d[i] == '#' {
+        let v: u32 = 0
+        if d[i + 1] == 'x' || d[i + 1] == 'X' {
+            for p in i + 2..semi { v = if v > 0x10FFFF { v } else { v * 16 + hex(d[p]) } }
+        } else {
+            for p in i + 1..semi { v = v * 10 + (d[p] - '0').to_u32() }
+        }
+        let k: u64 = 0
+        while k < BADREF.len() {
+            if BADREF[k] == v { push_cp(mut o, BADREF[k + 1])
+                return }
+            k += 2
+        }
+        if (v >= 0xD800 && v <= 0xDFFF) || v > 0x10FFFF { push_cp(mut o, 0xFFFD)
+            return }
+        for b in BADPOINT { if b == v { return } }
+        push_cp(mut o, v)
+        return
+    }
+    let w = d[i..semi + 1]
+    let k = entity(w)
+    if k != NONE { push_entity(mut o, k)
+        return }
+    let x = w.len() - 1
+    while x > 1 {
+        if x < 34 && !cont(w[x]) {
+            k = entity(w[0..x])
+            if k != NONE {
+                push_entity(mut o, k)
+                o.push_bytes(w[x..])
+                return
+            }
+        }
+        x -= 1
+    }
+    o.push_byte('&')
+    o.push_bytes(w)
+}
+
+pub fn unescape(mut o: std.bytes.Bytes, d: [u8]) {
+    let n = d.len()
+    let s: u64 = 0
+    let i = eamp(d, 0)
+    while i < n {
+        let e = charref_end(d, i + 1, n)
+        if e != NONE {
+            o.push_bytes(d[s..i])
+            push_charref(mut o, d, i + 1, e)
+            s = e + 1
+            i = eamp(d, s)
+        } else { i = eamp(d, i + 1) }
+    }
+    o.push_bytes(d[s..n])
+}
+fn eamp(d: [u8], p: u64) -> u64 { if p >= d.len() { d.len() } else { std.bytes.find_byte(d, p, d.len(), '&') } }
+
+/// & < > and "
+pub fn escape(mut o: std.bytes.Bytes, d: [u8]) {
+    let s: u64 = 0
+    let n = d.len()
+    for i in 0..n {
+        let c = d[i]
+        if c == '&' || c == '<' || c == '>' || c == '"' {
+            o.push_bytes(d[s..i])
+            if c == '&' { o.push_str("&amp;") } else if c == '<' { o.push_str("&lt;") } else if c == '>' { o.push_str("&gt;") } else { o.push_str("&quot;") }
+            s = i + 1
+        }
+    }
+    o.push_bytes(d[s..n])
+}
+
+pub fn safe_entity(mut o: std.bytes.Bytes, d: [u8]) {
+    if std.bytes.find_byte(d, 0, d.len(), '&') == d.len() {
+        escape(mut o, d)
+    } else {
+        let t = std.bytes.Bytes.with_capacity(d.len())
+        unescape(mut t, d)
+        escape(mut o, t.view_of())
+    }
+}
+
+const HEXD: str = "0123456789ABCDEF"
+
+/// Percent-encodes a link. False if it holds a lone surrogate, which Python refuses to encode.
+pub fn escape_url(mut o: std.bytes.Bytes, d: [u8]) -> bool {
+    let t = std.bytes.Bytes.with_capacity(d.len())
+    unescape(mut t, d)
+    let u = t.view_of()
+    let h: [u8] = HEXD
+    let ok = true
+    for i in 0..u.len() {
+        let c = u[i]
+        if ascii_alnum(c) || c == '_' || c == '.' || c == '-' || c == '~' || c == ':' || c == '/' || c == '?' || c == '#' || c == '@' || c == '!' || c == '$' || c == '&' || c == '(' || c == ')' || c == '*' || c == '+' || c == ',' || c == ';' || c == '=' || c == '%' {
+            o.push_byte(c)
+        } else {
+            if c == 0xED && i + 1 < u.len() && u[i + 1] >= 0xA0 { ok = false }
+            o.push_byte('%')
+            o.push_byte(h[(c >> 4).to_u64()])
+            o.push_byte(h[(c & 15).to_u64()])
+        }
+    }
+    ok
+}
+
+fn push_key(mut o: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        o.push_byte(if c >= 'a' && c <= 'z' { (c - 32).to_u8() } else { c.to_u8() })
+        return
+    }
+    let lo: u64 = 0
+    let hi = KEYCASE.len() / 4
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if KEYCASE[m * 4 + 1] < c { lo = m + 1 } else { hi = m }
+    }
+    // Runs of step 2 can overlap, so look at a few neighbours.
+    let k = if lo > 2 { lo - 2 } else { 0 }
+    while k < KEYCASE.len() / 4 && k < lo + 4 {
+        let a = KEYCASE[k * 4]
+        if c >= a && c <= KEYCASE[k * 4 + 1] && (c - a) % KEYCASE[k * 4 + 2] == 0 {
+            let t = KEYCASE[k * 4 + 3]
+            push_cp(mut o, t + (c - a))
+            return
+        }
+        k += 1
+    }
+    let j: u64 = 0
+    if (c >= KEYMANY[0] && c <= 0x0600) || (c >= 0x1E00 && c < 0x2000) || c >= 0xFB00 {
+        let t: [u8] = KEYMANY_TEXT
+        while j < KEYMANY.len() {
+            if KEYMANY[j] == c {
+                let a = KEYMANY[j + 1].to_u64()
+                o.push_bytes(t[a..a + KEYMANY[j + 2].to_u64()])
+                return
+            }
+            j += 3
+        }
+    }
+    push_cp(mut o, c)
+}
+
+/// " ".join(s.split()).lower().upper()
+pub fn unikey(mut o: std.bytes.Bytes, d: [u8]) {
+    let i: u64 = 0
+    let first = true
+    let gap = false
+    while i < d.len() {
+        let c = decode(d, i)
+        if is_space(c.c) { gap = true } else {
+            if gap && !first { o.push_byte(' ') }
+            push_key(mut o, c.c)
+            first = false
+            gap = false
+        }
+        i += c.n
+    }
+}
+
+/// ^( {0,3})\t at the start of every line becomes `width` columns, or the spaces and four more if `keep`.
+pub fn expand_tabs(mut o: std.bytes.Bytes, d: [u8], width: u64, keep: bool) {
+    let p: u64 = 0
+    let n = d.len()
+    while p < n {
+        let k: u64 = 0
+        while k < 3 && p + k < n && d[p + k] == ' ' { k += 1 }
+        let e = next_line(d, p, n)
+        if p + k < n && d[p + k] == '\t' {
+            for _ in 0..(if keep { k + 4 } else if width > k { width } else { k }) { o.push_byte(' ') }
+            p += k + 1
+        }
+        o.push_bytes(d[p..e])
+        p = e
+    }
+}
+
+/// ^ {0,n} (or ^ {n,} if `all`) removed at the start of every line.
+pub fn trim_lines(mut o: std.bytes.Bytes, d: [u8], n: u64, all: bool) {
+    let p: u64 = 0
+    let end = d.len()
+    while p < end {
+        let e = next_line(d, p, end)
+        let k = p
+        while k < e && d[k] == ' ' && (all || k - p < n) { k += 1 }
+        o.push_bytes(d[(if all && k - p < n { p } else { k })..e])
+        p = e
+    }
+}
+
+/// Drops white space after the final line break.
+pub fn strip_end(d: [u8]) -> (u64, bool) {
+    let r = rstrip(d, Sp { a: 0, b: d.len() })
+    let e = eol(d, r.b, d.len())
+    if e < d.len() { (e, true) } else { (d.len(), false) }
+}
+
+/// Removes tags, keeping what images say.
+pub fn striptags(mut o: std.bytes.Bytes, d: [u8]) {
+    let t = std.bytes.Bytes.with_capacity(d.len())
+    let p: u64 = 0
+    let n = d.len()
+    while p < n {
+        let i = std.bytes.find_byte(d, p, n, '<')
+        t.push_bytes(d[p..i])
+        if i == n { break }
+        let m = image_alt(d, i)
+        if m.end == NONE {
+            t.push_byte('<')
+            p = i + 1
+        } else {
+            t.push_bytes(d[m.alt.a..m.alt.b])
+            p = m.end
+        }
+    }
+    let u = t.view_of()
+    n = u.len()
+    p = 0
+    while p < n {
+        let i = std.bytes.find_byte(u, p, n, '<')
+        o.push_bytes(u[p..i])
+        if i == n { break }
+        let e = NONE
+        if starts(u, i, n, "<!--") {
+            let k = find(u, i + 4, eol(u, i + 4, n), "-->")
+            if k != NONE { e = k + 3 }
+        }
+        if e == NONE {
+            let k = std.bytes.find_byte(u, i, n, '>')
+            if k < n { e = k + 1 }
+        }
+        if e == NONE {
+            o.push_byte('<')
+            p = i + 1
+        } else { p = e }
+    }
+}
+
+@derive(Copy)
+struct Alt { alt: Sp, end: u64 }
+
+/// <img\b[^>]*\balt=("([^"]*)"|'([^']*)')[^>]*>
+fn image_alt(d: [u8], i: u64) -> Alt {
+    let no = Alt { alt: Sp { a: 0, b: 0 }, end: NONE }
+    let n = d.len()
+    if !starts(d, i, n, "<img") || i + 4 >= n { return no }
+    if word_at(d, i + 4) { return no }
+    let stop = std.bytes.find_byte(d, i, n, '>')
+    let p = stop
+    while p >= i + 4 {
+        if starts(d, p, n, "alt=") && p + 4 < n {
+            let c = before(d, 0, p).c
+            let q = d[p + 4]
+            if !(is_alnum(c) || c == '_') && (q == '"' || q == '\'') {
+                let e = std.bytes.find_byte(d, p + 5, n, q)
+                if e < n {
+                    let g = std.bytes.find_byte(d, e + 1, n, '>')
+                    if g < n { return Alt { alt: Sp { a: p + 5, b: e }, end: g + 1 } }
+                }
+            }
+        }
+        p -= 1
+    }
+    no
+}
+fn word_at(d: [u8], i: u64) -> bool {
+    let c = decode(d, i).c
+    is_alnum(c) || c == '_'
+}

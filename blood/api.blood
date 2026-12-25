@@ -1,0 +1,323 @@
+/// What the library offers to C.
+namespace mistune
+
+/// Hooks and switches, as bits.
+const O_ESCAPE: u64 = 1
+const O_SPOILER: u64 = 2
+const O_HARD: u64 = 4
+const O_TASKS: u64 = 8
+const O_ABBR: u64 = 16
+const O_EMPH: u64 = 32
+const O_FOOTNOTES: u64 = 64
+const O_HARM: u64 = 128
+
+pub fn Cfg.new() -> Cfg {
+    Cfg {
+        escape: true, spoiler: false, hard: false, tasks: false, abbr: false, py: false, fast: true, ptext: false,
+        max_block: 20, max_inline: 20, hooks: 0, harm: 0, seed: 0, call: 0, fill: 0,
+        sets: [], letters: [], irules: [], how: Vec.filled<bool>(256, false), ihow: Vec.filled<bool>(256, false), emph: true, trig: Vec.filled<u8>(256, 0), wide: [], protos: []
+    }
+}
+
+/// Rule numbers: nine lists for blocks (see Cfg.sets and SET_QUOTE) and one for inline rules, each ended by 0; then the protocols that are allowed, each ended by 0.
+fn read_cfg(opts: u64, max_block: u64, max_inline: u64, seed: u64, rules: [u8]) -> Cfg {
+    let c = Cfg.new()
+    c.escape = (opts & O_ESCAPE) != 0
+    c.spoiler = (opts & O_SPOILER) != 0
+    c.hard = (opts & O_HARD) != 0
+    c.tasks = (opts & O_TASKS) != 0
+    c.abbr = (opts & O_ABBR) != 0
+    c.emph = (opts & O_EMPH) != 0
+    c.harm = if (opts & O_HARM) != 0 { 1 } else { 0 }
+    c.hooks = opts & O_FOOTNOTES
+    c.max_block = max_block
+    c.max_inline = max_inline
+    c.seed = seed
+    let p: u64 = 0
+    for _ in 0..9 {
+        let v: Vec<u8> = []
+        let any = false
+        while rules[p] != 0 {
+            v.push(rules[p])
+            if rules[p] == B_NPTABLE || rules[p] >= 32 { any = true }
+            p += 1
+        }
+        p += 1
+        c.sets.push(move v)
+        c.letters.push(any)
+    }
+    while rules[p] != 0 {
+        c.irules.push(rules[p])
+        trigger(mut c, rules[p])
+        p += 1
+    }
+    read_protos(mut c, rules[p + 1..])
+    c
+}
+
+const STARTS: [str; 21] = ["", "\\", "`", "*_", "![", "]", "<", "<", "<", "\n", "\n", "h", "~", "=", "^", "^", "~", "[", "$", "[", ">"]
+fn trigger(mut c: Cfg, r: u8) {
+    if r.to_u64() < STARTS.len() {
+        let s: [u8] = STARTS[r.to_u64()]
+        for b in s { c.trig[b.to_u64()] = 1 }
+    }
+}
+
+fn Eng.new(move cfg: Cfg, room: u64, api: [u64]) -> Eng {
+    let e = Eng { pool: std.bytes.Bytes.with_capacity(room), toks: [], links: [], envs: [], env: 0, cfg: move cfg, api: [], err: 0, errat: NIL, level: 0 }
+    for a in api { e.api.push(a) }
+    // Place 0 and token 0 mean "none".
+    e.pool.push_byte(0)
+    e.toks.push(Tok {})
+    e.envs.push(Env.new())
+    e
+}
+
+/// The text with every line break as \n, and one at the end.
+fn load(mut e: Eng, d: [u8]) -> Sp {
+    let a = e.pool.len()
+    let n = d.len()
+    let s: u64 = 0
+    while s < n {
+        let i = std.bytes.find_byte(d, s, n, '\r')
+        e.pool.push_bytes(d[s..i])
+        if i == n { break }
+        e.pool.push_byte('\n')
+        s = if i + 1 < n && d[i + 1] == '\n' { i + 2 } else { i + 1 }
+    }
+    if e.pool.len() == a || e.pool.byte(e.pool.len() - 1) != '\n' { e.pool.push_byte('\n') }
+    Sp { a, b: e.pool.len() }
+}
+
+/// A whole document. mode 0 is HTML as a string, 1 is a list of tokens and 3 is
+/// [the tokens without the footnotes at the end, the environment].
+/// Returns a new Python object, or 0 with the reason in out[0].
+@export("mb_markdown")
+pub fn mb_markdown(d: [u8], rules: [u8], opts: u64, limits: [u64], mode: u64, api: [u64], mut out: [u64]) -> u64 {
+    provide { std.Unsafe } { provide { Py } { document(d, rules, opts, limits, mode, api, mut out) } }
+}
+
+fn document(d: [u8], rules: [u8], opts: u64, limits: [u64], mode: u64, api: [u64], mut out: [u64]) -> u64 needs { Py } {
+    out[0] = 99
+    let e = Eng.new(read_cfg(opts, limits[0], limits[1], limits[2], rules), d.len() + d.len() / 2 + 64, api)
+    let s = load(mut e, d)
+    let st = St.new(s, 0)
+    parse_block(mut e, mut st, 0)
+    if e.cfg.tasks { task_items(mut e) }
+    let hook = e.cfg.hooks != 0
+    if mode == 0 {
+        let o = std.bytes.Bytes.with_capacity(d.len() + d.len() / 2 + 64)
+        for t in st.toks { render(mut e, mut o, t) }
+        if e.err == 0 && hook && e.envs[0].notes.len() > 0 {
+            let f = notes(mut e)
+            render(mut e, mut o, f)
+        }
+        return finish(e, o, mut out)
+    }
+    let l = new_list(e)
+    for t in st.toks { add_tok(mut e, l, t, true) }
+    if e.err == 0 && hook && e.envs[0].notes.len() > 0 {
+        // Footnotes may use footnotes, which the environment then lists.
+        let f = notes(mut e)
+        let x = if mode == 1 { l } else { new_list(e) }
+        add_tok(mut e, x, f, true)
+        if mode != 1 { drop_obj(e, x) }
+    }
+    if mode == 1 { return finish_obj(e, l, mut out) }
+    let r = new_list(e)
+    add_obj(mut e, r, l)
+    let v = env_obj(mut e)
+    add_obj(mut e, r, v)
+    finish_obj(e, r, mut out)
+}
+
+/// The footnotes section.
+fn notes(mut e: Eng) -> u32 needs { Py } {
+    let v: Vec<u32> = []
+    let n = e.envs[0].notes.len()
+    for i in 0..n { v.push(footnote_item(mut e, i)) }
+    let id = tok(mut e, Tok { ty: T_FNS })
+    adopt(mut e, id, v[..])
+    id
+}
+
+// ---- sessions: parsing with Python at hand ----
+
+/// Reads which rules are Python's: rule numbers whose function is, ended by 0.
+fn read_session(mut c: Cfg, inl: bool, call: u64, fill: u64, how: [u8]) {
+    c.call = call
+    c.fill = fill
+    for r in how { if inl { c.ihow[r.to_u64()] = true } else { c.how[r.to_u64()] = true } }
+    c.py = how.len() > 0
+    if inl { for r in c.irules { if r >= 32 { c.py = true } } } else { for v in c.sets { for r in v { if r >= 32 { c.py = true } } } }
+}
+
+const O_ENV: u64 = 256
+const O_LINKED: u64 = 512
+const O_SLOW: u64 = 1024
+const O_PTEXT: u64 = 2048
+
+fn at_or(s: Sp, v: u64) -> u64 { if v > s.len() { s.b } else { s.a + v } }
+fn span(s: Sp, a: u64, b: u64) -> Sp { if a == NONE { NIL } else { Sp { a: at_or(s, a), b: at_or(s, b) } } }
+
+/// Parses the block state number 1 of the session. args: cursor, depth, the count of lazy lines, the size of the
+/// tokens already there, then for one rule alone (0 for all): rule, start, end and three groups, then the lazy
+/// lines. `d` is those tokens and then the source. out: error, cursor, the rule's answer + 1.
+@export("mb_block")
+pub fn mb_block(d: [u8], rules: [u8], how: [u8], opts: u64, limits: [u64], args: [u64], call: u64, fill: u64, api: [u64], mut out: [u64]) -> u64 {
+    provide { std.Unsafe } { provide { Py } { block_session(d, rules, how, opts, limits, args, call, fill, api, mut out) } }
+}
+
+fn block_session(d: [u8], rules: [u8], how: [u8], opts: u64, limits: [u64], args: [u64], call: u64, fill: u64, api: [u64], mut out: [u64]) -> u64 needs { Py } {
+    out[0] = 99
+    let e = Eng.new(read_cfg(opts, limits[0], limits[1], limits[2], rules), d.len() + d.len() / 2 + 64, api)
+    read_session(mut e.cfg, false, call, fill, how)
+    let ntoks = args[3]
+    let all = put(mut e, d)
+    let src = Sp { a: all.a + ntoks, b: all.b }
+    if (opts & O_ENV) != 0 { e.envs[0].py = 1 }
+    let st = St.new(src, args[1])
+    st.sid = 1
+    st.cur = at_or(src, args[0])
+    for t in take(mut e, Sp { a: all.a, b: src.a }) { st.toks.push(t) }
+    st.synced = st.toks.len()
+    for i in 0..args[2] { st.lazy.push(at_or(src, args[13 + i])) }
+    let rule = args[4]
+    if rule == 0 { parse_block(mut e, mut st, 0) } else if rule == 200 {
+        let q = extract_quote(mut e, mut st)
+        let o = std.bytes.Bytes.with_capacity(q.text.len())
+        for x in q.lazy { for i in 0..8 { o.push_byte(((x >> (i * 8)) & 255).to_u8()) } }
+        o.push_bytes(q.text.view_of())
+        let a: [i64; 6] = [q.lazy.len().to_i64(), 0, 0, 0, 0, 0]
+        let _ = ask_with(mut e, OP_QUOTE, mut a, o)
+        out[2] = if q.end == 0 { 0 } else { q.end - src.a + 1 }
+    } else {
+        let m = M { rule: rule.to_u8(), a: at_or(src, args[5]), b: at_or(src, args[6]), g1: span(src, args[7], args[8]), g2: span(src, args[9], args[10]), g3: span(src, args[11], args[12]) }
+        let r = run_own(mut e, mut st, m)
+        out[2] = if r == 0 { 0 } else { r - src.a + 1 }
+    }
+    if e.err == 0 || e.err == 2 { flush(mut e, mut st) }
+    out[1] = st.cur - src.a
+    if e.err == 0 && (opts & O_ENV) == 0 {
+        let v = env_obj(mut e)
+        ask_obj(mut e, OP_ENV, [0, 0, 0, 0, 0, 0], v)
+    }
+    let none = std.bytes.Bytes.new()
+    finish(e, none, mut out)
+}
+
+/// Parses inline texts that lie one after another in `d`. args: the state's number (0 for new ones), depth,
+/// in_link, in_image, the count of brackets, the size of the tokens, one rule or 0 (255 only settles emphasis),
+/// its start, end and group, the count of abbreviations, the count of texts; then the brackets by six, the
+/// lengths of the abbreviations and their texts, and the lengths of the texts. `d` is tokens, abbreviations, texts.
+/// Returns JSON, a list of tokens for each text. out: error, answer + 1, in_link, in_image.
+@export("mb_inline")
+pub fn mb_inline(d: [u8], rules: [u8], how: [u8], trig: [u8], opts: u64, limits: [u64], args: [u64], call: u64, fill: u64, api: [u64], mut out: [u64]) -> u64 {
+    provide { std.Unsafe } { provide { Py } { inline_session(d, rules, how, trig, opts, limits, args, call, fill, api, mut out) } }
+}
+
+fn inline_session(d: [u8], rules: [u8], how: [u8], trig: [u8], opts: u64, limits: [u64], args: [u64], call: u64, fill: u64, api: [u64], mut out: [u64]) -> u64 needs { Py } {
+    out[0] = 99
+    let e = Eng.new(read_cfg(opts, limits[0], limits[1], limits[2], rules), d.len() + d.len() / 2 + 64, api)
+    read_session(mut e.cfg, true, call, fill, how)
+    e.cfg.fast = (opts & O_SLOW) == 0
+    if !e.cfg.fast {
+        e.cfg.trig[32] = 1
+        // A line break may start with the backslash, whether or not that is a rule of its own.
+        if e.cfg.trig[10] != 0 { e.cfg.trig[92] = 1 }
+    }
+    let i: u64 = 0
+    while i < trig.len() {
+        let k = decode(trig, i)
+        if k.n == 1 { e.cfg.trig[trig[i].to_u64()] = 1 } else {
+            e.cfg.wide.push(k.c)
+            e.cfg.trig[trig[i].to_u64()] = 2
+        }
+        i += k.n
+    }
+    e.cfg.ptext = (opts & O_PTEXT) != 0
+    e.envs[0].py = 1
+    e.envs[0].linked = (opts & O_LINKED) != 0
+    let all = put(mut e, d)
+    let p = all.a + args[5]
+    let at: u64 = 12 + args[4] * 6
+    for _ in 0..args[10] {
+        let k = Sp { a: p, b: p + args[at] }
+        let v = Sp { a: k.b, b: k.b + args[at + 1] }
+        if k.len() > 0 && e.envs[0].abbrs.at(e.pool.view_of(), e.pool.view_range(k.a, k.b), e.cfg.seed) == NONE { e.envs[0].abbrs.add(e.pool.view_of(), k, Lk { url: v }, e.cfg.seed) }
+        p = v.b
+        at += 2
+    }
+    if args[0] != 0 {
+        let src = Sp { a: p, b: p + args[at] }
+        let s = Inl.new(src, args[1])
+        s.sid = 1
+        s.in_link = args[2] != 0
+        s.in_image = args[3] != 0
+        for t in take(mut e, Sp { a: all.a, b: all.a + args[5] }) { s.toks.push(t) }
+        s.synced = s.toks.len()
+        for i in 0..args[4] {
+            let b = 12 + i * 6
+            s.br.push(Bracket { start: at_or(src, args[b]), at: args[b + 1], image: args[b + 2] != 0, active: args[b + 3] != 0, nested: args[b + 4] != 0, deep: args[b + 5] })
+        }
+        let r = args[6]
+        if r == 0 { parse_inline(mut e, mut s) } else if r == 255 { finish_inline(mut e, mut s) } else {
+            s.pos = at_or(src, args[7])
+            let m = IM { rule: r.to_u8(), b: at_or(src, args[8]), g: NIL }
+            if m.rule == I_FOOT || m.rule == I_MATH || m.rule == I_DISPLAY { m.g = Sp { a: at_or(src, args[9]), b: at_or(src, args[11]) } }
+            let x = irun_own(mut e, mut s, m)
+            out[1] = if x == 0 { 0 } else { x - src.a + 1 }
+            out[4] = s.br.len()
+            for i in 0..s.br.len() {
+                let b = s.br[i]
+                let w = 5 + i * 6
+                if w + 6 <= out.len() {
+                    out[w] = b.start - src.a
+                    out[w + 1] = b.at
+                    out[w + 2] = if b.image { 1 } else { 0 }
+                    out[w + 3] = if b.active { 1 } else { 0 }
+                    out[w + 4] = if b.nested { 1 } else { 0 }
+                    out[w + 5] = b.deep
+                }
+            }
+        }
+        if e.err == 0 { iflush(mut e, mut s, r == 0 || r == 255) }
+        out[2] = if s.in_link { 1 } else { 0 }
+        out[3] = if s.in_image { 1 } else { 0 }
+        let none = std.bytes.Bytes.new()
+        return finish(e, none, mut out)
+    }
+    let all_lists = new_list(e)
+    for i in 0..args[11] {
+        let src = Sp { a: p, b: p + args[at + i] }
+        p = src.b
+        let s = Inl.new(src, args[1])
+        let a = e.toks.len()
+        let b = e.links.len()
+        let c = e.pool.len()
+        parse_inline(mut e, mut s)
+        if e.err != 0 { break }
+        let l = new_list(e)
+        for t in s.toks { add_tok(mut e, l, t, false) }
+        add_obj(mut e, all_lists, l)
+        e.toks.truncate(a)
+        e.links.truncate(b)
+        e.pool.truncate(c)
+    }
+    finish_obj(e, all_lists, mut out)
+}
+
+fn finish(e: Eng, o: std.bytes.Bytes, mut out: [u64]) -> u64 needs { Py } {
+    out[0] = e.err
+    if e.err == 3 { return new_text(e, e.pool.view_range(e.errat.a, e.errat.b)) }
+    if e.err != 0 { 0 } else { new_text(e, o.view_of()) }
+}
+fn finish_obj(e: Eng, v: u64, mut out: [u64]) -> u64 needs { Py } {
+    if e.err == 0 && v != 0 {
+        out[0] = 0
+        return v
+    }
+    drop_obj(e, v)
+    let none = std.bytes.Bytes.new()
+    finish(e, none, mut out)
+}

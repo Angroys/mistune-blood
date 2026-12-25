@@ -1,0 +1,7 @@
+mistune-blood is a rewrite of mistune 3.4.0 (https://github.com/lepture/mistune),
+Copyright (c) 2014, Hsiaoming Yang. It is distributed under the same BSD 3-Clause
+licence, whose full text, with the original's copyright notice, conditions and
+disclaimer, is in LICENSE.mistune and applies to this package as a whole.
+
+Neither the name of the original's creator nor the names of its contributors
+endorse or promote this package.
