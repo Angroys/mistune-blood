@@ -1,7 +1,6 @@
-# mistune-blood
+# mistune-blood: a mistune alternative in Blood for parsing Markdown in Python
 
-The Markdown parser [mistune](https://github.com/lepture/mistune) 3.4.0 by Hsiaoming Yang, rewritten in Blood.
-Python loads it with ctypes. Modules, names, arguments, defaults, results and errors are those of the original:
+mistune-blood is a rewrite of the Markdown parser [mistune](https://github.com/lepture/mistune) 3.4.0 by Hsiaoming Yang in [Blood](https://github.com/anomalyco/blood), loaded from Python through ctypes. It gives Python developers on Apple silicon Macs a drop-in `import mistune` package with the original modules, names, arguments, defaults, results, and errors. It is not made or endorsed by the author of mistune, and it uses the original BSD 3-Clause licence (see `LICENSE` and `LICENSE.mistune`).
 
 ```python
 import mistune_blood as mistune
@@ -10,8 +9,7 @@ mistune.html("Hello **world**")
 md = mistune.create_markdown(plugins=["table", "footnotes"], renderer="ast")
 ```
 
-It is not made or endorsed by the author of mistune. The licence is the original's, BSD 3-Clause: see `LICENSE` and
-`LICENSE.mistune`.
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Install
 
@@ -107,3 +105,17 @@ Python 3.15, a busy machine. `python bench.py FOLDER` repeats them.
 Peak memory of a process converting 5 MB, median of 5: to HTML 162 MB for mistune and 82 MB here; to tokens 132 MB and
 154 MB, of which the tokens themselves are about 95 MB in both. The rest here is the text held twice as UTF-8 and the
 parser's own tables, which are only freed when the last token is made.
+
+## Questions
+
+### Can mistune-blood replace mistune in a Python project?
+
+On Apple silicon Macs running macOS 15 or later, it passes all 1,324 tests and 158 subtests of mistune 3.4.0 with `import mistune` unchanged. It cannot replace mistune on Linux or Windows, or in code that overrides `BlockState` or `InlineState` methods, changes core block patterns, or relies on private underscore names and interleaved parse-and-render order. Those unsupported customizations either raise `NotImplementedError` or behave differently.
+
+### How do mistune-blood speed and memory compare to mistune?
+
+In benchmarks measured by this project on Apple silicon with Python 3.15, `html()` on 1 MB of English technical text took 8.9 ms versus 334 ms for mistune, and running all plugins to HTML on 1 MB took 9.4 ms versus 406 ms. For 5 MB inputs measured by this project, peak memory was 82 MB versus 162 MB for HTML output, and 154 MB versus 132 MB when building token dicts. Custom Python rules, hooks, or render methods call back into Python and run slower than stock paths.
+
+### Does mistune-blood support mistune plugins and custom renderers?
+
+Blood handles all 14 built-in plugins' syntax, block and inline parsing, HTML output, and token creation, while Python handles classes, `register()`, directives, `toc`, and the Markdown and reStructuredText renderers' structure. Stock parsers, plugins, and the HTML renderer run in one call into Blood, while custom rules or render methods work by calling back into Python within documented limits such as at most 218 own rules.
